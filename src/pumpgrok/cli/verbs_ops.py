@@ -31,7 +31,6 @@ from pumpgrok.config.settings import ConfigError, Settings
 from pumpgrok.core.errors import DataStale, ReplayMissingRecord
 from pumpgrok.core.idempotency import canonical_json
 from pumpgrok.core.units import sol_to_lamports
-from pumpgrok.datafeed import transport as datafeed_transport
 from pumpgrok.doctor import (
     doctor_report,
     event_mode_problems,
@@ -42,7 +41,6 @@ from pumpgrok.doctor import (
 )
 from pumpgrok.ledger.paths import PAPER_LEDGER_PATH
 from pumpgrok.ledger.store import LedgerStore
-from pumpgrok.replay.clock import WallClock
 from pumpgrok.reporting.daily import DailyReport
 from pumpgrok.reporting.render import render_daily, render_weekly
 from pumpgrok.reporting.weekly import WeeklyReport
@@ -67,26 +65,23 @@ def _doctor_verb(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _live_serve(args: argparse.Namespace, settings: Settings) -> int:
-    """Serve the live-data paper root. --mode live never reaches this handler."""
-    # Deferred so importing the CLI does not load the event bus.
-    from pumpgrok.datafeed import feed_loop  # noqa: PLC0415
-
+    """Serve the live-data paper desk onto the gate ledger. --mode live never reaches this."""
     endpoint = args.rpc
+    from pumpgrok.supervisor.continuous_paper import serve_live_paper  # noqa: PLC0415
+
     try:
-        transport = datafeed_transport.make_read_transport(endpoint)
+        return serve_live_paper(
+            endpoint=endpoint,
+            api_key=settings.rpc.api_key,
+            budget=settings.risk,
+            limits=settings.limits,
+            exits=settings.exits,
+            seed=settings.replay.seed,
+            once=bool(args.once),
+            portal_ws_url=settings.data.ws_url,
+        )
     except ValueError as exc:
         raise UsageError("live serve --rpc endpoint is invalid") from exc
-    return feed_loop.serve_once(
-        endpoint=endpoint,
-        transport=transport,
-        clock=WallClock(),
-        data_dir=Path("var") / "live-serve",
-        budget=settings.risk,
-        limits=settings.limits,
-        once=bool(args.once),
-        rng_seed=settings.replay.seed,
-        portal_ws_url=settings.data.ws_url,
-    )
 
 
 def _live_verb(args: argparse.Namespace, settings: Settings) -> int:

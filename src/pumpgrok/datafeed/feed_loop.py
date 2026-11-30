@@ -14,11 +14,13 @@ import asyncio
 import signal
 import tempfile
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, closing
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
+
+from pydantic import SecretStr
 
 from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.datafeed import transport as feed_transport
@@ -264,6 +266,7 @@ async def _record_session(
     max_age_s: float,
     max_observations: int,
     portal_ws_url: str,
+    api_key: SecretStr | None = None,
 ) -> Path:
     pinned = PinnedClock(clock)
     recorder = recorder_factory(dataset_dir, clock=pinned)
@@ -328,10 +331,13 @@ async def _record_session(
                     portal_frames=portal_frames,
                     logs_frames=logs_frames,
                     portal_socket=feed_transport.open_websocket(
-                        portal_ws_url, stream=PORTAL_STREAM
+                        portal_ws_url, stream=PORTAL_STREAM, clock=clock
                     ),
                     logs_socket=feed_transport.open_websocket(
-                        _ws_url(endpoint), stream=LOGS_STREAM
+                        _ws_url(endpoint),
+                        stream=LOGS_STREAM,
+                        api_key=api_key,
+                        clock=clock,
                     ),
                     mints=mints,
                 )
@@ -356,6 +362,7 @@ def record_session(
     max_age_s: float = _MAX_AGE_S,
     max_observations: int = _MAX_OBSERVATIONS,
     portal_ws_url: str | None = None,
+    api_key: SecretStr | None = None,
 ) -> Path:
     """Record a paper session into ``dataset_dir`` and seal it.
 
@@ -380,6 +387,7 @@ def record_session(
             max_age_s=max_age_s,
             max_observations=max_observations,
             portal_ws_url=portal_url,
+            api_key=api_key,
         )
     )
 
@@ -450,6 +458,62 @@ async def _pump_until_stopped(pump: Coroutine[Any, Any, None]) -> None:
             loop.remove_signal_handler(sig)
 
 
+def _bind_stop(stop: asyncio.Event) -> list[signal.Signals]:
+    """Point SIGINT and SIGTERM at ``stop``. Signals the loop cannot take are skipped."""
+    loop = asyncio.get_running_loop()
+    installed: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError, ValueError):
+            continue
+        installed.append(sig)
+    return installed
+
+
+def _task_error(task: asyncio.Task[object]) -> BaseException | None:
+    if task.done() and not task.cancelled():
+        return task.exception()
+    return None
+
+
+async def _run_with_companion(
+    pump: Coroutine[Any, Any, None],
+    companion: Coroutine[Any, Any, None],
+    *,
+    until_stopped: bool,
+) -> None:
+    """Run the frame pump and a desk loop together.
+
+    ``until_stopped`` also ends both on SIGTERM or SIGINT. The first failure
+    is re-raised after both tasks are cancelled.
+    """
+    pump_task = asyncio.create_task(pump)
+    side_task = asyncio.create_task(companion)
+    installed: list[signal.Signals] = []
+    stop_task: asyncio.Task[bool] | None = None
+    if until_stopped:
+        stop = asyncio.Event()
+        installed = _bind_stop(stop)
+        stop_task = asyncio.create_task(stop.wait())
+    waiters: list[Any] = [pump_task, side_task]
+    if stop_task is not None:
+        waiters.append(stop_task)
+    try:
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        failure = _task_error(pump_task) or _task_error(side_task)
+        if failure is not None:
+            raise failure
+    finally:
+        for task in (pump_task, side_task, stop_task):
+            if task is not None:
+                task.cancel()
+        pending = [task for task in (pump_task, side_task, stop_task) if task is not None]
+        await asyncio.gather(*pending, return_exceptions=True)
+        for sig in installed:
+            asyncio.get_running_loop().remove_signal_handler(sig)
+
+
 async def _serve(
     *,
     endpoint: str,
@@ -465,6 +529,10 @@ async def _serve(
     portal_ws_url: str | None = None,
     pump_window_s: float | None = None,
     session_factory: Callable[[str], feed_transport.WebsocketSession] | None = None,
+    api_key: SecretStr | None = None,
+    event_handler: Callable[[Any], Any] | None = None,
+    killswitch_dir: Path | None = None,
+    companion: Callable[[Any], Coroutine[Any, Any, None]] | None = None,
 ) -> None:
     """Serve the live-data paper desk: subscribe on the sockets, then pump them.
 
@@ -475,11 +543,14 @@ async def _serve(
     pair the recorder composes, into the live paper root's bridge.
     """
     portal_url = portal_ws_url if portal_ws_url is not None else _ws_url(endpoint)
-    factory = (
-        session_factory
-        if session_factory is not None
-        else lambda url: feed_transport.WebsocketSession(url, clock=clock)
-    )
+    logs_url = _ws_url(endpoint)
+
+    def _production_session(url: str) -> feed_transport.WebsocketSession:
+        # The provider key authenticates the RPC logs socket only. PumpPortal is not that RPC.
+        key = api_key if url == logs_url else None
+        return feed_transport.WebsocketSession(url, clock=clock, api_key=key)
+
+    factory = session_factory if session_factory is not None else _production_session
     routed = feed_transport.RoutedReadTransport(
         http=transport,
         portal=factory(portal_url),
@@ -497,6 +568,8 @@ async def _serve(
         limits=limits,
         max_age_s=max_age_s,
         max_observations=max_observations,
+        handler=cast("Callable[[Event], Awaitable[None]] | None", event_handler),
+        killswitch_dir=killswitch_dir,
     )
     try:
         pinned = PinnedClock(clock)
@@ -540,37 +613,27 @@ async def _serve(
             )
             await portal.subscribe()
             await logs.subscribe()
-            if once:
-                window = _ONCE_PUMP_WINDOW_S if pump_window_s is None else pump_window_s
-                await _pump(
-                    clock=pinned,
-                    arrivals=clock,
-                    deadline=pinned.monotonic() + window,
-                    portal=portal,
-                    logs=logs,
-                    recorder=root.bridge.recorder,
-                    portal_frames=portal_frames,
-                    logs_frames=logs_frames,
-                    portal_socket=routed.portal_frames(),
-                    logs_socket=routed.logs_frames(),
-                    mints=None,
-                )
+            window = _ONCE_PUMP_WINDOW_S if pump_window_s is None else pump_window_s
+            pump = _pump(
+                clock=pinned,
+                arrivals=clock,
+                deadline=pinned.monotonic() + window if once else float("inf"),
+                portal=portal,
+                logs=logs,
+                recorder=root.bridge.recorder,
+                portal_frames=portal_frames,
+                logs_frames=logs_frames,
+                portal_socket=routed.portal_frames(),
+                logs_socket=routed.logs_frames(),
+                mints=None,
+            )
+            side = companion(root) if companion is not None else None
+            if side is not None:
+                await _run_with_companion(pump, side, until_stopped=not once)
+            elif once:
+                await pump
             else:
-                await _pump_until_stopped(
-                    _pump(
-                        clock=pinned,
-                        arrivals=clock,
-                        deadline=float("inf"),
-                        portal=portal,
-                        logs=logs,
-                        recorder=root.bridge.recorder,
-                        portal_frames=portal_frames,
-                        logs_frames=logs_frames,
-                        portal_socket=routed.portal_frames(),
-                        logs_socket=routed.logs_frames(),
-                        mints=None,
-                    )
-                )
+                await _pump_until_stopped(pump)
     finally:
         root.close()
         await routed.aclose()
@@ -591,6 +654,10 @@ def serve_once(
     portal_ws_url: str | None = None,
     pump_window_s: float | None = None,
     session_factory: Callable[[str], feed_transport.WebsocketSession] | None = None,
+    api_key: SecretStr | None = None,
+    event_handler: Callable[[Any], Any] | None = None,
+    killswitch_dir: Path | None = None,
+    companion: Callable[[Any], Coroutine[Any, Any, None]] | None = None,
 ) -> int:
     """Build the live-data paper root, subscribe on the sockets and pump live frames.
 
@@ -613,6 +680,10 @@ def serve_once(
             portal_ws_url=portal_ws_url,
             pump_window_s=pump_window_s,
             session_factory=session_factory,
+            api_key=api_key,
+            event_handler=event_handler,
+            killswitch_dir=killswitch_dir,
+            companion=companion,
         )
     )
     return 0

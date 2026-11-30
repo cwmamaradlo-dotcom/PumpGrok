@@ -85,6 +85,7 @@ These verbs run on the paper path and never move funds. Live mode refuses `run -
 - `uv run pumpgrok replay trim --dataset NAME --max-events N --keep-mints-with-fills` trims a dataset. `--keep-mints-with-fills` is required and is the only keep rule; `--max-events N` keeps the last N kept events.
 - `uv run pumpgrok replay rebuild-ticks --dataset NAME` rebuilds ticks from a recording.
 - `uv run pumpgrok replay import --dataset NAME` writes an imported dataset under NAME.
-- `uv run pumpgrok live serve --rpc ENDPOINT [--once]` serves the live-data paper root. `--rpc` is required and has no default (owner decision 4). `--once` runs one paper cycle and exits.
+- `uv run pumpgrok run --mode paper --live-paper` runs the continuous paper desk on the live feed and writes `source=paper` to `var/ledger.sqlite`. See `docs/runbooks/recorder.md`.
+- `uv run pumpgrok live serve --rpc ENDPOINT [--once]` runs that same desk. `--rpc` is required and has no default. `--once` exits after one tick.
 
 Scheduled backtests publish their verdict as a JournalNote with NoteKind verdict (`src/pumpgrok/backtest/scheduler.py`). No event kind was added (owner decision 6).

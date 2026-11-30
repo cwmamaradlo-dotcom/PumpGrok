@@ -1,0 +1,19 @@
+{
+  "task_id": "live-paper-feed",
+  "bot": "bot-00-chief",
+  "branch": "cursor/live-paper-feed-00b0",
+  "purpose": "RPC header auth on the datafeed and a continuous live-data paper desk that writes source=paper to var/ledger.sqlite.",
+  "status": "ready",
+  "not_verified": [
+    "No live Helius or public RPC call was made.",
+    "Live RPC buys stay refused by the existing curve-layout entry gate; the counting test uses a verified fixture curve with ledger source=paper.",
+    "docker compose up was not started."
+  ],
+  "commands": [
+    {"cmd": "make lint", "exit_code": 0},
+    {"cmd": "uv run mypy src/", "exit_code": 0},
+    {"cmd": "uv run pytest -q", "exit_code": 0},
+    {"cmd": "bash scripts/check.sh", "exit_code": 0},
+    {"cmd": "bash scripts/verify_doc_commands.sh", "exit_code": 0}
+  ]
+}

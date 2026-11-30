@@ -46,8 +46,7 @@ def test_env_proxy_skips_empty_values(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _FakeResponse:
-    def raise_for_status(self) -> None:
-        return None
+    status_code = 200
 
     def json(self) -> dict[str, object]:
         return {"jsonrpc": "2.0", "result": "ok", "id": 1}
@@ -65,7 +64,8 @@ class _FakeAsyncClient:
     async def __aexit__(self, *exc: object) -> None:
         return None
 
-    async def post(self, url: str, json: dict[str, object]) -> _FakeResponse:
+    async def post(self, url: str, json: dict[str, object], **kwargs: object) -> _FakeResponse:
+        del url, kwargs
         return _FakeResponse()
 
 

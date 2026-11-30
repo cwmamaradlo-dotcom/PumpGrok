@@ -31,8 +31,10 @@ def test_no_host_bind_mount_for_state() -> None:
 
 
 def test_no_hosted_run_until_hard07() -> None:
-    # Honest precondition: no hosted live run starts until HARD-07 passes.
-    # The only serve path in the file is the bundled fixture replay loop.
+    # The default service is paper, not live. The fixture loop stays available
+    # on the replay profile.
     text = Path("docker-compose.yml").read_text(encoding="utf-8")
     assert "tests/fixtures/replay/smoke" in text
     assert "--serve" in text
+    assert "--live-paper" in text
+    assert "--mode live" not in text

@@ -1,0 +1,448 @@
+"""Continuous live-data paper session.
+
+One long-running process trades on the live PumpPortal and RPC feeds and
+appends ``source=paper`` rows to the gate ledger ``var/ledger.sqlite``.
+Restart reads that chain back (:func:`recover`) before the next tick, so
+open positions, the kill latch and the human autonomy level survive a
+crash. Buys go through the intent router, which journals and places
+nothing below ``autonomous-paper``. Sells go through the exit rules. Both
+reach the paper adapter, so the daily-loss halt, the kill switch and the
+risk limits still apply.
+
+The curve-layout entry gate is unchanged: a live RPC buy is still refused
+until that gate admits the price. A fill the adapter does accept is
+``source=paper`` and counts toward the live gate's paper window. This
+module does not sign, does not broadcast, and does not construct a live
+adapter.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from pydantic import SecretStr
+
+from pumpgrok.config.settings import ExitsSettings
+from pumpgrok.core.adapter import OrderRequest, Side
+from pumpgrok.core.ids import IdFactory
+from pumpgrok.core.risk_budget import RiskBudget
+from pumpgrok.datafeed import transport as datafeed_transport
+from pumpgrok.datafeed.price import LivePriceSource
+from pumpgrok.events.models import Event
+from pumpgrok.execution.paper_adapter import PaperAdapter
+from pumpgrok.ledger.autonomy import read_autonomy
+from pumpgrok.ledger.paths import DESK_DATA_DIR, PAPER_LEDGER_PATH
+from pumpgrok.ledger.store import LedgerStore
+from pumpgrok.replay.clock import Clock, WallClock, format_ts_utc, parse_ts_utc
+from pumpgrok.replay.rng import make_rng
+from pumpgrok.risk.engine import RiskEngine
+from pumpgrok.risk.limits import EngineLimits
+from pumpgrok.strategies.allocation import Allocation, AllocationError
+from pumpgrok.strategies.base import Intent, StrategyContext
+from pumpgrok.strategies.tape import Tick
+from pumpgrok.supervisor.exit_rules import ExitRules
+from pumpgrok.supervisor.intent_router import IntentRouter
+from pumpgrok.supervisor.live_paper import LivePaperRoot, strategy_factory
+from pumpgrok.supervisor.recovery import RestoredState, recover
+from pumpgrok.supervisor.scheduler.replay_runtime import _await_order
+from pumpgrok.supervisor.scheduler.supervisor import ROSTER, SEAT_CADENCES, TICK_S, Supervisor
+from pumpgrok.supervisor.seat_task import SeatContext
+from pumpgrok.tools.risk.kill_switch import flatten_hook_for
+
+log = logging.getLogger(__name__)
+
+_SNIPER = "bot-04-sniper"
+_EXIT = "bot-06-exit"
+_RISK = "bot-02-risk"
+_SLIPPAGE_BPS = 100
+# Trading seats wait long enough that one paper confirmation (at most 20s,
+# twice) finishes inside the seat timeout.
+_TRADE_CADENCE_S = 20.0
+_PRICE_SCALE = 1_000_000
+_MAX_RESERVE = 10**24
+# Inside the declared bounds. The operator's active param set overrides it.
+_DEFAULT_PARAMS: dict[str, dict[str, Any]] = {"momentum_breakout": {"breakout_bps": 500}}
+
+
+def _reserve(value: object) -> int | None:
+    """A positive integer reserve inside the hard cap, else None."""
+    if type(value) is not int or value <= 0 or value > _MAX_RESERVE:
+        return None
+    return value
+
+
+def tick_from_event(event: Event) -> Tick | None:
+    """One strategy tick from a curve event, or None when the payload is unusable.
+
+    Token names and other text on the frame are ignored. Reserves must be
+    positive integers inside a hard cap; anything else is dropped.
+    """
+    payload = event.payload if str(event.kind) == "curve_tick" else None
+    if not isinstance(payload, Mapping):
+        return None
+    mint = payload.get("mint")
+    sol = _reserve(payload.get("S"))
+    tokens = _reserve(payload.get("T"))
+    if not isinstance(mint, str) or not mint.strip() or sol is None or tokens is None:
+        return None
+    price = (sol * _PRICE_SCALE) // tokens
+    raw_ts = payload.get("ts_utc")
+    stamp = raw_ts if isinstance(raw_ts, str) and raw_ts else event.occurred_at
+    try:
+        ts = parse_ts_utc(stamp)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if price <= 0:
+        return None
+    return Tick(ts=ts, mint=mint, price_lamports=price)
+
+
+class _LiveCurves:
+    """Exit-rule curve reads over the live price source. No graduation cache."""
+
+    def __init__(self, prices: LivePriceSource) -> None:
+        self._prices = prices
+
+    async def curve(self, mint: str) -> Any:
+        return await self._prices.curve(mint)
+
+    def last_open_reserves(self, mint: str) -> tuple[int, int] | None:
+        del mint
+        return None
+
+
+class PaperSession:
+    """The paper desk for one ledger: supervisor, strategy, router, exits, adapter."""
+
+    def __init__(
+        self,
+        *,
+        store: LedgerStore,
+        clock: Clock,
+        adapter: PaperAdapter,
+        risk: RiskEngine,
+        curves: Any,
+        budget: RiskBudget,
+        exits: ExitsSettings | None = None,
+        strategies: dict[str, Any] | None = None,
+        strategy_ids: tuple[str, ...] = ("momentum_breakout",),
+        params: dict[str, dict[str, Any]] | None = None,
+        inbox: deque[Tick] | None = None,
+        seat_cadences: Mapping[str, float] | None = None,
+        seed: int = 0,
+    ) -> None:
+        self._store = store
+        self._clock = clock
+        self._adapter = adapter
+        self._risk = risk
+        self._inbox: deque[Tick] = inbox if inbox is not None else deque()
+        self._ticks: list[Tick] = []
+        merged = {key: dict(value) for key, value in _DEFAULT_PARAMS.items()}
+        for key, value in (params or {}).items():
+            merged.setdefault(key, {}).update(value)
+        self._params = merged
+        self._ids = IdFactory(clock, make_rng(seed))
+        built = (
+            strategies
+            if strategies is not None
+            else {sid: strategy_factory(sid)(self._params.get(sid, {})) for sid in strategy_ids}
+        )
+        if not built:
+            raise ValueError("paper session needs at least one strategy")
+        self._strategies = built
+        self._allocation = Allocation(
+            desk_budget_lamports=budget.paper_equity_lamports,
+            slices_lamports=dict.fromkeys(built, budget.paper_equity_lamports),
+        )
+        self._router = IntentRouter(
+            store=store,
+            place=self._place,
+            clock=clock,
+            source="paper",
+            correlation_id="intent-router",
+        )
+        self._exits = (
+            ExitRules(
+                store=store,
+                curves=curves,
+                exits=exits if exits is not None else ExitsSettings(),
+                clock=clock,
+                place_sell=self._sell,
+            )
+            if curves is not None
+            else None
+        )
+        risk.attach_flatten_hook(
+            flatten_hook_for(store, adapter.inflight_barrier, adapter.close_position)
+        )
+        cadences = dict(SEAT_CADENCES)
+        cadences[_SNIPER] = _TRADE_CADENCE_S
+        cadences[_EXIT] = _TRADE_CADENCE_S
+        if seat_cadences is not None:
+            cadences.update(seat_cadences)
+        cycles: dict[str, Callable[[SeatContext], Awaitable[Mapping[str, Any] | None]]] = (
+            dict.fromkeys(ROSTER, self._idle)
+        )
+        cycles[_RISK] = self._risk_cycle
+        cycles[_SNIPER] = self._sniper_cycle
+        cycles[_EXIT] = self._exit_cycle
+        self._supervisor = Supervisor(
+            store=store,
+            clock=clock,
+            rng=make_rng(seed),
+            cycles=cycles,
+            mode="paper",
+            source="paper",
+            correlation_id="desk",
+            risk=risk,
+            budget=budget,
+            seat_cadences=cadences,
+        )
+        # Restart reconciliation: the chain must verify, then open positions
+        # are restored before any seat places. A fresh ledger verifies empty.
+        self.restored: RestoredState = recover(store, clock)
+
+    @property
+    def supervisor(self) -> Supervisor:
+        return self._supervisor
+
+    @property
+    def store(self) -> LedgerStore:
+        return self._store
+
+    def push(self, tick: Tick) -> None:
+        """Queue one market tick for the next sniper cycle."""
+        self._inbox.append(tick)
+
+    async def tick(self) -> dict[str, str]:
+        """One supervisor tick. Due seats run in roster order."""
+        return await self._supervisor.tick_once(heartbeats=False)
+
+    def _sync_autonomy(self) -> str:
+        """Copy the ledger's human level onto the risk engine before an order.
+
+        The router re-reads the ledger itself. The engine mints an autonomous
+        approval only at ``autonomous-paper``, so a level change is honoured
+        on the next order without rebuilding the engine.
+        """
+        level = read_autonomy(self._store)
+        if level == "autonomous-paper":
+            self._risk._autonomy = "autonomous-paper"
+        else:
+            self._risk._autonomy = "manual-ticket"
+        return level
+
+    def _drain(self) -> list[Intent]:
+        """Step every queued tick once. A backwards stamp is dropped."""
+        intents: list[Intent] = []
+        last = self._ticks[-1].ts if self._ticks else None
+        while self._inbox:
+            tick = self._inbox.popleft()
+            if last is not None and tick.ts < last:
+                continue
+            last = tick.ts
+            self._ticks.append(tick)
+            tape = tuple(self._ticks)
+            for strategy_id, strategy in self._strategies.items():
+                strategy.on_tick(tick)
+                intent = strategy.decide(
+                    StrategyContext(
+                        tape=tape,
+                        params=dict(self._params.get(strategy_id, {})),
+                        now=tick.ts,
+                    )
+                )
+                if intent is None:
+                    continue
+                if intent.strategy_id != strategy_id:
+                    log.warning("strategy intent id mismatch; dropped")
+                    continue
+                try:
+                    self._allocation.spend(intent.strategy_id, intent.size_lamports)
+                except AllocationError:
+                    log.warning("strategy intent over slice; dropped")
+                    continue
+                intents.append(intent)
+        return intents
+
+    async def _place(self, request: OrderRequest) -> Any:
+        self._sync_autonomy()
+        seat = _EXIT if request.side is Side.SELL else _SNIPER
+        return await _await_order(
+            self._clock,
+            self._adapter.place(
+                request,
+                seat=seat,
+                source="paper",
+                correlation_id="intent-router",
+                exit_reason=request.exit_reason,
+            ),
+        )
+
+    async def _sell(self, mint: str, ticket: str, units: int, rule: str) -> dict[str, Any]:
+        self._sync_autonomy()
+        request = OrderRequest(
+            ticket_id=ticket,
+            mint=mint,
+            side=Side.SELL,
+            decision_id=self._ids.ulid(),
+            token_units=units,
+            max_slippage_bps=_SLIPPAGE_BPS,
+            approval_id=f"apr-{self._ids.ulid()}",
+            exit_reason=rule,  # type: ignore[arg-type]
+            correlation_id="exit-rules",
+        )
+        fill = await _await_order(
+            self._clock,
+            self._adapter.place(
+                request,
+                seat=_EXIT,
+                source="paper",
+                correlation_id="exit-rules",
+                exit_reason=rule,
+            ),
+        )
+        status = getattr(fill, "status", "unknown")
+        reason = getattr(fill, "reason", "") or ""
+        return {"status": str(status), "reason": str(reason)}
+
+    async def _idle(self, ctx: SeatContext) -> dict[str, Any]:
+        del ctx
+        return {}
+
+    async def _risk_cycle(self, ctx: SeatContext) -> dict[str, Any]:
+        del ctx
+        self._sync_autonomy()
+        await self._risk.poll_kill_sources()
+        halt = self._risk.evaluate_halts(source="paper", correlation_id="desk")
+        return {"halt": halt or ""}
+
+    async def _sniper_cycle(self, ctx: SeatContext) -> dict[str, Any]:
+        del ctx
+        routed = 0
+        for intent in self._drain():
+            await self._router.route(intent)
+            routed += 1
+        return {"routed": routed}
+
+    async def _exit_cycle(self, ctx: SeatContext) -> dict[str, Any]:
+        del ctx
+        if self._exits is None:
+            return {"sold": 0}
+        sold = await self._exits.check(self._clock.now())
+        return {"sold": len(sold)}
+
+
+def serve_live_paper(
+    *,
+    endpoint: str,
+    budget: RiskBudget,
+    limits: EngineLimits,
+    clock: Clock | None = None,
+    exits: ExitsSettings | None = None,
+    api_key: SecretStr | None = None,
+    seed: int = 0,
+    once: bool = False,
+    portal_ws_url: str | None = None,
+    data_dir: Path | None = None,
+    killswitch_dir: Path | None = None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    strategy_ids: tuple[str, ...] = ("momentum_breakout",),
+    params: dict[str, dict[str, Any]] | None = None,
+    session_factory: Callable[[str], Any] | None = None,
+    pump_window_s: float | None = None,
+) -> int:
+    """Run the paper desk on the live feed until stopped, or for one window.
+
+    The ledger is ``var/ledger.sqlite`` (``data_dir / ledger.sqlite``).
+    Rows the adapter accepts are ``source=paper``. Returns 0.
+    """
+    # Deferred: the feed loop imports this module's neighbours, not this module.
+    from pumpgrok.datafeed import feed_loop  # noqa: PLC0415
+    from pumpgrok.supervisor.health import HealthServer  # noqa: PLC0415
+
+    used_clock = clock if clock is not None else WallClock()
+    inbox: deque[Tick] = deque()
+    exit_settings = exits if exits is not None else ExitsSettings()
+    root_dir = data_dir if data_dir is not None else PAPER_LEDGER_PATH.parent
+    latch_dir = killswitch_dir if killswitch_dir is not None else DESK_DATA_DIR
+
+    async def _handler(event: Event) -> None:
+        tick = tick_from_event(event)
+        if tick is not None:
+            inbox.append(tick)
+
+    def _companion(root: LivePaperRoot) -> Any:
+        session = PaperSession(
+            store=root.store,
+            clock=used_clock,
+            adapter=root.adapter,
+            risk=root.risk,
+            curves=_LiveCurves(root.prices),
+            budget=budget,
+            exits=exit_settings,
+            strategy_ids=strategy_ids,
+            params=params,
+            inbox=inbox,
+            seed=seed,
+        )
+
+        async def _loop() -> None:
+            server: HealthServer | None = None
+            if port > 0:
+                server = HealthServer(
+                    used_clock,
+                    session.supervisor.health_status,
+                    session.supervisor.ready,
+                )
+                await server.start(host, port)
+                log.info(
+                    "live paper listening on %s:%d (ledger_source=paper)",
+                    host,
+                    port,
+                )
+            try:
+                while True:
+                    await session.tick()
+                    await used_clock.sleep(TICK_S)
+                    if once:
+                        return
+            finally:
+                if server is not None:
+                    await server.stop()
+
+        return _loop()
+
+    try:
+        transport = datafeed_transport.make_read_transport(
+            endpoint, api_key=api_key, clock=used_clock
+        )
+    except ValueError as exc:
+        raise ValueError("live paper endpoint is invalid") from exc
+    return feed_loop.serve_once(
+        endpoint=endpoint,
+        transport=transport,
+        clock=used_clock,
+        data_dir=root_dir,
+        budget=budget,
+        limits=limits,
+        once=once,
+        rng_seed=seed,
+        portal_ws_url=portal_ws_url,
+        pump_window_s=pump_window_s,
+        session_factory=session_factory,
+        api_key=api_key,
+        event_handler=_handler,
+        killswitch_dir=latch_dir,
+        companion=_companion,
+    )
+
+
+def paper_stamp(clock: Clock) -> str:
+    """UTC stamp for a paper row. Exposed for tests that append autonomy first."""
+    return format_ts_utc(clock.now())
