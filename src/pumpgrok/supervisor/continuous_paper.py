@@ -35,6 +35,7 @@ from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.datafeed import transport as datafeed_transport
 from pumpgrok.datafeed.events import CurveObservation
 from pumpgrok.datafeed.price import LivePriceSource
+from pumpgrok.datafeed.transport import FeedGate
 from pumpgrok.events.models import Event
 from pumpgrok.execution.paper_adapter import PaperAdapter
 from pumpgrok.ledger.autonomy import read_autonomy
@@ -220,6 +221,7 @@ class PaperSession:
         inbox: deque[Tick] | None = None,
         seat_cadences: Mapping[str, float] | None = None,
         seed: int = 0,
+        feed_gate: FeedGate | None = None,
     ) -> None:
         self._store = store
         self._clock = clock
@@ -232,6 +234,8 @@ class PaperSession:
         self.dropped_ticks = 0
         self.skipped_signals = 0
         self._skip_seq = 0
+        self._feed_gate = feed_gate
+        self._entries_held = False
         merged = {key: dict(value) for key, value in _DEFAULT_PARAMS.items()}
         for key, value in (params or {}).items():
             merged.setdefault(key, {}).update(value)
@@ -505,8 +509,47 @@ class PaperSession:
         halt = self._risk.evaluate_halts(source="paper", correlation_id="desk")
         return {"halt": halt or ""}
 
+    def _pause_reason(self) -> str | None:
+        if self._feed_gate is None:
+            return None
+        return self._feed_gate.block_reason()
+
+    def _note_pause(self, reason: str | None) -> None:
+        """Journal the transition into and out of a stale-feed entry pause."""
+        if reason is not None and not self._entries_held:
+            self._entries_held = True
+            self._journal_feed(f"entries paused: {reason}")
+            return
+        if reason is None and self._entries_held:
+            self._entries_held = False
+            self._journal_feed("entries resumed")
+
+    def _journal_feed(self, text: str) -> None:
+        self._skip_seq += 1
+        ts_utc = format_ts_utc(self._clock.now())
+        self._store.append(
+            ts_utc=ts_utc,
+            source="paper",
+            correlation_id="desk",
+            idempotency_key=f"feed-pause|{self._skip_seq}|{ts_utc}",
+            type="JournalNote",
+            payload={
+                "source": "paper",
+                "seat": _SNIPER,
+                "note_kind": "note",
+                "text": text[:500],
+                "refs": [],
+            },
+        )
+        log.info("paper %s", text)
+
     async def _sniper_cycle(self, ctx: SeatContext) -> dict[str, Any]:
         del ctx
+        reason = self._pause_reason()
+        self._note_pause(reason)
+        if reason is not None:
+            # Ticks stay queued. Exits and risk keep their own cycles.
+            return {"routed": 0, "paused": reason}
         routed = 0
         for intent in self._drain():
             if await self._route(intent):
@@ -562,6 +605,9 @@ def serve_live_paper(
     session_factory: Callable[[str], Any] | None = None,
     pump_window_s: float | None = None,
     max_observations: int | None = None,
+    silence_s: float = 60.0,
+    outage_s: float = 600.0,
+    auth_fail_limit: int = 3,
 ) -> int:
     """Run the paper desk on the live feed until stopped, or for one window.
 
@@ -574,6 +620,7 @@ def serve_live_paper(
 
     used_clock = clock if clock is not None else WallClock()
     box = TickInbox()
+    gate = FeedGate()
     exit_settings = exits if exits is not None else ExitsSettings()
     root_dir = data_dir if data_dir is not None else PAPER_LEDGER_PATH.parent
     latch_dir = killswitch_dir if killswitch_dir is not None else DESK_DATA_DIR
@@ -598,6 +645,7 @@ def serve_live_paper(
             params=params,
             inbox=box.ticks,
             seed=seed,
+            feed_gate=gate,
         )
 
         async def _loop() -> None:
@@ -620,6 +668,7 @@ def serve_live_paper(
                     f" observations={len(root.prices)} price_dropped={root.prices.dropped}"
                     f" tick_dropped={session.dropped_ticks} inbox_dropped={box.dropped}"
                     f" signals_skipped={session.skipped_signals}"
+                    f"{gate.counters()}"
                 )
 
             try:
@@ -657,6 +706,10 @@ def serve_live_paper(
         killswitch_dir=latch_dir,
         companion=_companion,
         on_curve=_on_curve,
+        silence_s=silence_s,
+        outage_s=outage_s,
+        auth_fail_limit=auth_fail_limit,
+        feed_gate=gate,
         max_observations=(
             max_observations if max_observations is not None else feed_loop._MAX_OBSERVATIONS
         ),

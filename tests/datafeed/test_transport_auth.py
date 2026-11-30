@@ -7,6 +7,7 @@ on the injected clock. Offline: httpx and the websocket opener are fakes.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -33,6 +34,7 @@ class _Clock:
 
     async def sleep(self, seconds: float) -> None:
         self.slept.append(seconds)
+        await asyncio.sleep(0)
 
 
 class _Response:

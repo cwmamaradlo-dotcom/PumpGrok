@@ -95,6 +95,12 @@ class DataSettings(BaseModel):
     request_timeout: float = 10.0
     # Live curve book. A full book drops the oldest mint; it does not raise.
     observation_cap: int = Field(default=256, ge=1, le=4096)
+    # A socket with no frame for this long is treated as dead and reconnected.
+    silence_s: float = Field(default=60.0, gt=0, le=3600)
+    # A feed that stays down this long halts the desk. 429s stay on backoff.
+    outage_s: float = Field(default=600.0, gt=0, le=86400)
+    # Consecutive 401/403 handshakes before the desk halts. Other errors reconnect.
+    auth_fail_limit: int = Field(default=3, ge=1, le=20)
 
     @field_validator("rest_url")
     @classmethod
