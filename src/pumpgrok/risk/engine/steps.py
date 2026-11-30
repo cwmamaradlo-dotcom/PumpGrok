@@ -529,10 +529,19 @@ class _EngineSteps:
             if pos.token_units <= 0:
                 continue
             if not pos.last_mtm_ts_utc:
-                raise _Fail("data_stale", f"mint={mint} no MarkToMarket yet")
+                raise _Fail("data_stale", self._stale_detail(ctx, mint, "missing", limit))
             age = now - parse_ts_utc(pos.last_mtm_ts_utc)
             if age > limit:
-                raise _Fail("data_stale", f"mint={mint} mtm age {age:.1f}s")
+                raise _Fail("data_stale", self._stale_detail(ctx, mint, f"{age:.1f}s", limit))
+
+    def _stale_detail(self, ctx: _StepCtx, mint: str, age: str, limit: float) -> str:
+        """OrderRejected text: mark age, the staleness window, and the floor inputs."""
+        size = int(ctx.final_size or 0)
+        floor = int(self._budget.liquidity_floor_multiple) * size
+        reserves = self._get_reserves(mint) if self._get_reserves else None
+        s0 = "missing" if reserves is None else str(reserves[0])
+        threshold = str(int(limit)) if limit == int(limit) else str(limit)
+        return f"mint={mint} age={age} threshold={threshold} S0={s0} floor={floor}"
 
     def _step_size_too_small(self, ctx: _StepCtx) -> None:
         ctx.mark("size_too_small")

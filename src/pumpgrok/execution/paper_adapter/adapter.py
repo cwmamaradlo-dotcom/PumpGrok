@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -69,6 +69,7 @@ class PaperAdapter(
         self._limits = limits if limits is not None else EngineLimits()
         self._fees = fees if fees is not None else PAPER_DEFAULT_FEE_MODEL
         self._price = price_source
+        self._curve_fallback: Callable[[str], Awaitable[CurveSnapshot | None]] | None = None
         self._source = source
         self._p_drop = p_drop
         self._entry_policy = entry_policy
@@ -160,7 +161,21 @@ class PaperAdapter(
     async def _read_curve(self, mint: str) -> CurveSnapshot | None:
         if self._price is None:
             return None
-        return await self._price.curve(mint)
+        snapshot = await self._price.curve(mint)
+        if snapshot is not None:
+            return snapshot
+        fallback = getattr(self, "_curve_fallback", None)
+        if fallback is None:
+            return None
+        from pumpgrok.datafeed.curve_read import accept_fresh  # noqa: PLC0415
+        from pumpgrok.datafeed.price import LivePriceSource  # noqa: PLC0415
+
+        if type(self._price) is not LivePriceSource:
+            return None
+        fresh = await fallback(mint)
+        if not isinstance(fresh, CurveSnapshot):
+            return None
+        return accept_fresh(fresh, now=self._clock.now())
 
     async def _read_entry_curve(self, mint: str) -> CurveSnapshot | None:
         """BUY read under the entry policy, bound to one source object.

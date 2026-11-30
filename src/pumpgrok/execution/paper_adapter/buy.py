@@ -426,6 +426,10 @@ class _BuyMixin:
             return self._reserve_detail(None, int(request.size_lamports or 0))
         if reason == "below_liquidity_floor":
             return self._reserve_detail(curve, int(request.size_lamports or 0))
+        if reason == "data_stale":
+            text = getattr(self._risk, "_refusal_detail", "")
+            if isinstance(text, str) and "S0=" in text and "floor=" in text:
+                return text
         return "risk refused"
 
     def _stale_reading(self, mint: str, curve: CurveSnapshot | None) -> CurveSnapshot | None:

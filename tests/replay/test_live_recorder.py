@@ -173,7 +173,6 @@ def test_seal_refuses_unlisted_jsonl(tmp_path: Path) -> None:
     [
         ("invalid-name", ValueError),
         ("existing-jsonl", DatasetConflict),
-        ("stray-file", DatasetConflict),
     ],
 )
 async def test_dataset_conflicts_are_refused_before_publication(
@@ -185,9 +184,6 @@ async def test_dataset_conflicts_are_refused_before_publication(
     if conflict == "existing-jsonl":
         dataset.mkdir()
         (dataset / "other.jsonl").write_text("{}\n", encoding="utf-8")
-    if conflict == "stray-file":
-        dataset.mkdir()
-        (dataset / "notes.txt").write_text("stray\n", encoding="utf-8")
     bus = EventBus(clock=clock, handler=_handle, dlq=lambda _event: None)
     recorder = LiveRecorder(dataset, clock=clock)
 
@@ -196,6 +192,32 @@ async def test_dataset_conflicts_are_refused_before_publication(
     assert bus.pending_p2(EventKind.curve_tick, observation.mint) is None
     assert not (dataset / "events.jsonl").exists()
     assert not (dataset / "manifest.json").exists()
+
+
+async def test_sidecar_snapshot_does_not_skip_frames(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = FixtureClock(1_767_225_600.0)
+    observation = CurveObservation("Mint111", clock.utc_iso(), 10, 20, False, "fixture")
+    dataset = tmp_path / "live-ticks"
+    dataset.mkdir()
+    snap = dataset / "feed.jsonl.box-store-snap-1"
+    snap.write_text("keep-me\n", encoding="utf-8")
+    (dataset / "notes.txt").write_text("operator note\n", encoding="utf-8")
+    bus = EventBus(clock=clock, handler=_handle, dlq=lambda _event: None)
+    recorder = LiveRecorder(dataset, clock=clock)
+
+    with caplog.at_level("WARNING"):
+        await ObservationBridge(bus=bus, recorder=recorder).publish(observation)
+        await ObservationBridge(bus=bus, recorder=recorder).publish(
+            CurveObservation("Mint111", clock.utc_iso(), 11, 20, False, "fixture")
+        )
+
+    assert (dataset / "events.jsonl").exists()
+    assert snap.read_text(encoding="utf-8") == "keep-me\n"
+    assert (dataset / "notes.txt").read_text(encoding="utf-8") == "operator note\n"
+    warnings = [rec.message for rec in caplog.records if "ignoring sidecar" in rec.message]
+    assert len(warnings) == 1
 
 
 async def test_new_dataset_directory_sync_failure_prevents_publication(
