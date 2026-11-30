@@ -32,7 +32,7 @@ from pumpgrok.datafeed.mintbook import MintBook
 from pumpgrok.datafeed.portal import PortalFeed
 from pumpgrok.datafeed.readonly import ReadOnlyBoundary, ReadTransport
 from pumpgrok.datafeed.resync import RollingWindowLimiter
-from pumpgrok.datafeed.transport import Arrival, RecordingJsonRpc, read_arrivals
+from pumpgrok.datafeed.transport import Arrival, FeedHalted, RecordingJsonRpc, read_arrivals
 from pumpgrok.datafeed.watchset import WatchSet
 from pumpgrok.events.models import Event
 from pumpgrok.events.sources import SourceSupervisor
@@ -218,6 +218,25 @@ def _short_exc(exc: BaseException) -> str:
 _SKIP_LOG = _SkipLog()
 
 
+def _journal_feed_halt(store: Any, clock: Clock, reason: str) -> None:
+    """One source=paper note naming why the desk stopped. The process then exits."""
+    ts_utc = format_ts_utc(clock.now())
+    store.append(
+        ts_utc=ts_utc,
+        source="paper",
+        correlation_id="desk",
+        idempotency_key=f"feed-halt|{ts_utc}",
+        type="JournalNote",
+        payload={
+            "source": "paper",
+            "seat": "desk",
+            "note_kind": "note",
+            "text": f"feed halted: {reason}"[:500],
+            "refs": [],
+        },
+    )
+
+
 def note_frame_skip(stream: str, exc: BaseException) -> None:
     """Record one skipped frame. The message and a short traceback are rate-limited."""
     _SKIP_LOG.note(stream, exc)
@@ -313,6 +332,13 @@ async def _pump(
             payload = arrival.payload
             if payload is None:
                 if arrival.failure is not None:
+                    if isinstance(arrival.failure, FeedHalted):
+                        log.error(
+                            "live paper feed halted (%s): %s",
+                            arrival.stream,
+                            arrival.failure,
+                        )
+                        raise arrival.failure
                     log.error(
                         "live paper feed halted (%s %s)",
                         arrival.stream,
@@ -657,7 +683,11 @@ async def _serve(
     killswitch_dir: Path | None = None,
     companion: Callable[[Any], Coroutine[Any, Any, None]] | None = None,
     on_curve: Callable[[Any], None] | None = None,
-) -> None:
+    silence_s: float = 60.0,
+    outage_s: float = 600.0,
+    auth_fail_limit: int = 3,
+    feed_gate: Any | None = None,
+) -> int:
     """Serve the live-data paper desk: subscribe on the sockets, then pump them.
 
     The subscriptions are websocket-only methods, so the boundary's transport is
@@ -672,7 +702,17 @@ async def _serve(
     def _production_session(url: str) -> feed_transport.WebsocketSession:
         # The provider key authenticates the RPC logs socket only. PumpPortal is not that RPC.
         key = api_key if url == logs_url else None
-        return feed_transport.WebsocketSession(url, clock=clock, api_key=key)
+        name = "logs" if url == logs_url else "pumpportal"
+        return feed_transport.WebsocketSession(
+            url,
+            clock=clock,
+            api_key=key,
+            reconnect=True,
+            name=name,
+            silence_s=silence_s,
+            outage_s=outage_s,
+            auth_fail_limit=auth_fail_limit,
+        )
 
     factory = session_factory if session_factory is not None else _production_session
     routed = feed_transport.RoutedReadTransport(
@@ -680,7 +720,10 @@ async def _serve(
         portal=factory(portal_url),
         logs=factory(_ws_url(endpoint)),
     )
+    if feed_gate is not None:
+        feed_gate.bind(routed.entry_block, routed.counter_text)
     rpc = RecordingJsonRpc(endpoint, routed, None, clock)
+    code = 0
     root = await build_live_paper_root(
         mode="paper",
         endpoint=endpoint,
@@ -754,9 +797,14 @@ async def _serve(
             )
             side = companion(root) if companion is not None else None
             await _started(root.bridge.bus, _dispatch_pump(once=once, pump=pump, side=side))
+    except FeedHalted as exc:
+        log.error("live paper feed halted: %s", exc)
+        _journal_feed_halt(root.store, clock, str(exc))
+        code = 1
     finally:
         root.close()
         await routed.aclose()
+    return code
 
 
 def serve_once(
@@ -779,6 +827,10 @@ def serve_once(
     killswitch_dir: Path | None = None,
     companion: Callable[[Any], Coroutine[Any, Any, None]] | None = None,
     on_curve: Callable[[Any], None] | None = None,
+    silence_s: float = 60.0,
+    outage_s: float = 600.0,
+    auth_fail_limit: int = 3,
+    feed_gate: Any | None = None,
 ) -> int:
     """Build the live-data paper root, subscribe on the sockets and pump live frames.
 
@@ -786,7 +838,7 @@ def serve_once(
     default :data:`_ONCE_PUMP_WINDOW_S`). Without it, the pump runs until
     SIGTERM or SIGINT. Returns 0.
     """
-    asyncio.run(
+    return asyncio.run(
         _serve(
             endpoint=endpoint,
             transport=transport,
@@ -806,6 +858,9 @@ def serve_once(
             killswitch_dir=killswitch_dir,
             companion=companion,
             on_curve=on_curve,
+            silence_s=silence_s,
+            outage_s=outage_s,
+            auth_fail_limit=auth_fail_limit,
+            feed_gate=feed_gate,
         )
     )
-    return 0

@@ -32,6 +32,7 @@ from pumpgrok.datafeed.readonly import (
 )
 from pumpgrok.replay.clock import Clock, WallClock
 from pumpgrok.replay.live_recorder import TRANSACTION_STREAM
+from pumpgrok.replay.rng import make_rng
 
 log = logging.getLogger(__name__)
 
@@ -275,6 +276,63 @@ async def open_websocket(
 
 _ACK_TIMEOUT_S = 15.0
 _END: object = object()
+_RECONNECT_BASE_S = 1.0
+_RECONNECT_CAP_S = 60.0
+_DEFAULT_SILENCE_S = 60.0
+_DEFAULT_OUTAGE_S = 600.0
+_DEFAULT_AUTH_FAILS = 3
+_SUBSCRIPTION_METHODS = frozenset({"subscribeNewToken", "subscribeMigration", "logsSubscribe"})
+_AUTH_STATUSES = frozenset({401, 403})
+
+
+class FeedHalted(RuntimeError):
+    """The live feed stopped after a sustained outage or repeated auth failures."""
+
+
+def _reconnect_delay_s(attempt: int, jitter_unit: float) -> float:
+    """Backoff for reconnect attempt ``attempt`` (1-based): 1s, 2s, 4s, capped at 60s.
+
+    ``jitter_unit`` is in ``[0, 1)`` and adds at most one second, still under the cap.
+    """
+    base = _RECONNECT_BASE_S
+    for _ in range(max(attempt - 1, 0)):
+        base *= 2.0
+        if base >= _RECONNECT_CAP_S:
+            return _RECONNECT_CAP_S
+    extra = jitter_unit if 0.0 <= jitter_unit < 1.0 else 0.0
+    if base + extra > _RECONNECT_CAP_S:
+        return _RECONNECT_CAP_S
+    return base + extra
+
+
+def _status_in(exc: BaseException) -> int | None:
+    """HTTP status carried by a redacted feed error, if it names one."""
+    text = str(exc)
+    for code in (401, 403, 429):
+        if f"status={code}" in text:
+            return code
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int):
+        return status
+    return None
+
+
+def _safe_exc(exc: BaseException) -> str:
+    """Type plus a short message. A URL or key-looking message contributes the type only."""
+    text = str(exc).replace("\n", " ").strip()
+    lowered = text.lower()
+    if "://" in text or "api-key" in lowered or "api_key" in lowered:
+        return type(exc).__name__
+    if not text:
+        return type(exc).__name__
+    return f"{type(exc).__name__}: {text[:160]}"
+
+
+def _matcher_for(frame: Mapping[str, object]) -> Callable[[dict[str, object]], bool]:
+    if frame.get("method") == "logsSubscribe":
+        return _is_rpc_response(frame.get("id"))
+    return _is_portal_ack
 
 
 class WebsocketSession:
@@ -288,6 +346,12 @@ class WebsocketSession:
     matching frame to the waiter and queues every other frame for
     :meth:`frames`, so a data frame that arrives while a subscription is being
     acknowledged is buffered, never consumed as the acknowledgement.
+
+    With ``reconnect``, a close, a read error, or ``silence_s`` without a frame
+    drops the socket, waits with exponential backoff, connects again and
+    resends the subscriptions. 401 and 403 count toward ``auth_fail_limit``.
+    429 stays on that backoff. A down stretch of ``outage_s``, or that many
+    auth failures, raises :class:`FeedHalted` instead of looping forever.
     """
 
     def __init__(
@@ -297,12 +361,24 @@ class WebsocketSession:
         clock: Clock | None = None,
         connect_fn: Callable[..., Any] | None = None,
         api_key: SecretStr | None = None,
+        reconnect: bool = False,
+        name: str = "websocket",
+        silence_s: float = _DEFAULT_SILENCE_S,
+        outage_s: float = _DEFAULT_OUTAGE_S,
+        auth_fail_limit: int = _DEFAULT_AUTH_FAILS,
+        rng: Any | None = None,
     ) -> None:
         _validate_endpoint(url)
         self._url = url
         self._clock = clock if clock is not None else WallClock()
         self._connect_fn = connect_fn
         self._headers = auth_headers(api_key)
+        self._reconnect = reconnect
+        self._name = name
+        self._silence_s = silence_s
+        self._outage_s = outage_s
+        self._auth_fail_limit = auth_fail_limit
+        self._rng = rng if rng is not None else make_rng()
         self._context: Any = None
         self._socket: Any = None
         self._reader: asyncio.Task[None] | None = None
@@ -312,22 +388,240 @@ class WebsocketSession:
         ) = None
         self._send_lock = asyncio.Lock()
         self._failure: BaseException | None = None
+        self._closed = False
+        self._connected = False
+        self._ever_connected = False
+        self._ready = asyncio.Event()
+        self._stopped = asyncio.Event()
+        self._subscriptions: list[dict[str, object]] = []
+        self._outage_since: float | None = None
+        self._last_activity: float | None = None
+        self.disconnects = 0
+        self.reconnects = 0
+        self.auth_failures = 0
+        self.silence_trips = 0
+
+    def _mono(self) -> float:
+        mono = getattr(self._clock, "monotonic", None)
+        if callable(mono):
+            return float(mono())
+        now = getattr(self._clock, "now", None)
+        if callable(now):
+            return float(now())
+        return 0.0
+
+    def block_reason(self) -> str | None:
+        """Why new entries must wait, or None when this socket is up and fresh.
+
+        Before the first successful connect the desk is still starting, so
+        entries are not paused. After that, a dropped socket or a silence
+        longer than ``silence_s`` pauses them.
+        """
+        if not self._ever_connected:
+            return None
+        if not self._connected:
+            return "disconnected"
+        last = self._last_activity
+        if last is None:
+            return None
+        if self._mono() - last >= self._silence_s:
+            return "stale"
+        return None
 
     async def _ensure(self) -> Any:
+        if self._reader is None:
+            self._reader = asyncio.create_task(self._read())
+        await self._wait_ready()
+        if self._socket is None:
+            raise self._failure or ConnectionError("websocket closed")
+        return self._socket
+
+    async def _yield_once(self) -> None:
+        """Let a waiting sender observe the open socket before the read loop starts."""
+        yielder = getattr(self._clock, "yield_to_loop", None)
+        if callable(yielder):
+            await yielder()
+            return
+        await self._clock.sleep(0)
+
+    async def _wait_ready(self) -> None:
+        if not self._ready.is_set():
+            await self._ready.wait()
         if self._socket is not None:
-            return self._socket
+            return
+        if self._failure is not None:
+            raise self._failure
+        raise ConnectionError("websocket closed")
+
+    async def _read(self) -> None:
+        try:
+            while not self._closed:
+                try:
+                    halted = await self._connect_until_up()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._fail(exc)
+                    return
+                if halted is not None or self._closed:
+                    if halted is not None:
+                        self._fail(halted)
+                    return
+                await self._yield_once()
+                try:
+                    await self._consume()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._drop_socket()
+                    self._ready.clear()
+                    if self._closed or not self._reconnect:
+                        self._fail(exc)
+                        return
+                    halted = await self._after_drop(exc)
+                    if halted is not None:
+                        self._fail(halted)
+                        return
+        finally:
+            self._finish_reader()
+
+    def _fail(self, exc: BaseException) -> None:
+        self._failure = exc
+        self._connected = False
+        self._stopped.set()
+        # Wake a sender blocked in _ensure. The socket is already gone, so it raises.
+        self._ready.set()
+        if not self._reconnect:
+            log.warning("websocket session read failed (%s)", type(exc).__name__)
+
+    def _finish_reader(self) -> None:
+        waiter = self._waiter
+        self._waiter = None
+        if waiter is not None and not waiter[1].done():
+            failure = self._failure
+            if failure is None:
+                failure = ConnectionError("websocket closed before its response arrived")
+            waiter[1].set_exception(failure)
+        self._stopped.set()
+        self._data.put_nowait(_END)
+
+    async def _connect_until_up(self) -> FeedHalted | None:
+        while not self._closed:
+            try:
+                await self._open_socket()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                halted = await self._after_drop(exc)
+                if halted is not None:
+                    return halted
+                continue
+            try:
+                if self.disconnects:
+                    await self._replay_subscriptions()
+                self._mark_up()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._drop_socket()
+                halted = await self._after_drop(exc)
+                if halted is not None:
+                    return halted
+                continue
+            return None
+        return None
+
+    async def _after_drop(self, exc: BaseException) -> FeedHalted | None:
+        """Count one drop. Reconnect sleeps; a halt returns without another attempt."""
+        if not self._reconnect:
+            raise exc
+        halted = self._note_drop(exc)
+        if halted is not None:
+            return halted
+        await self._clock.sleep(_reconnect_delay_s(self.disconnects, self._jitter()))
+        since = self._outage_since
+        if since is not None and self._mono() - since >= self._outage_s:
+            return FeedHalted(
+                f"websocket outage exceeded {self._outage_s:.0f}s "
+                f"name={self._name} disconnects={self.disconnects}"
+            )
+        return None
+
+    def _jitter(self) -> float:
+        draw = self._rng.random()
+        if isinstance(draw, bool) or not isinstance(draw, (int, float)):
+            return 0.0
+        unit = float(draw)
+        if unit < 0.0 or unit >= 1.0:
+            return 0.0
+        return unit
+
+    async def _open_socket(self) -> None:
         self._context, self._socket = await _enter_socket(
             self._url,
             headers=self._headers,
             clock=self._clock,
             connect_fn=self._connect_fn,
         )
-        self._reader = asyncio.create_task(self._read())
-        return self._socket
 
-    async def _read(self) -> None:
+    def _mark_up(self) -> None:
+        now = self._mono()
+        self._connected = True
+        self._ever_connected = True
+        self._last_activity = now
+        if self.disconnects:
+            self.reconnects += 1
+            self.auth_failures = 0
+            self._outage_since = None
+            log.info(
+                "websocket reconnected name=%s count=%d",
+                self._name,
+                self.reconnects,
+            )
+        self._ready.set()
+
+    def _note_drop(self, exc: BaseException) -> FeedHalted | None:
+        self.disconnects += 1
+        self._connected = False
+        now = self._mono()
+        if self._outage_since is None:
+            self._outage_since = now
+        status = _status_in(exc)
+        if status in _AUTH_STATUSES:
+            self.auth_failures += 1
+            log.warning(
+                "websocket auth failure name=%s status=%s count=%d",
+                self._name,
+                status,
+                self.auth_failures,
+            )
+            if self.auth_failures >= self._auth_fail_limit:
+                return FeedHalted(
+                    f"websocket auth failed name={self._name} "
+                    f"status={status} count={self.auth_failures}"
+                )
+        else:
+            log.warning(
+                "websocket disconnected name=%s (%s) count=%d",
+                self._name,
+                _safe_exc(exc),
+                self.disconnects,
+            )
+        if now - self._outage_since >= self._outage_s:
+            return FeedHalted(
+                f"websocket outage exceeded {self._outage_s:.0f}s "
+                f"name={self._name} disconnects={self.disconnects}"
+            )
+        return None
+
+    async def _consume(self) -> None:
+        socket = self._socket
+        if socket is None:
+            raise ConnectionError("websocket closed")
+        watch = asyncio.create_task(self._watch()) if self._reconnect else None
         try:
-            async for message in self._socket:
+            async for message in socket:
+                self._note_activity()
                 payload = _object_payload(message)
                 waiter = self._waiter
                 if waiter is not None and waiter[0](payload):
@@ -336,20 +630,79 @@ class WebsocketSession:
                         waiter[1].set_result(payload)
                     continue
                 await self._data.put(payload)
-        except Exception as exc:
-            # Not a swallow: the failure is stored and re-raised to the waiter
-            # and to frames() consumers when the stream ends (see the finally).
-            log.warning("websocket session read failed (%s)", type(exc).__name__)
-            self._failure = exc
         finally:
-            waiter = self._waiter
-            self._waiter = None
-            if waiter is not None and not waiter[1].done():
-                failure = self._failure
-                if failure is None:
-                    failure = ConnectionError("websocket closed before its response arrived")
-                waiter[1].set_exception(failure)
-            await self._data.put(_END)
+            if watch is not None:
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
+        if self._reconnect and not self._closed:
+            raise ConnectionError("websocket closed")
+
+    def _note_activity(self) -> None:
+        self._last_activity = self._mono()
+
+    async def _watch(self) -> None:
+        step = self._silence_s if self._silence_s < 1.0 else 1.0
+        while not self._closed:
+            await self._clock.sleep(step)
+            if self._closed or not self._connected:
+                continue
+            last = self._last_activity
+            if last is None or self._mono() - last < self._silence_s:
+                continue
+            self.silence_trips += 1
+            log.warning(
+                "websocket silent name=%s seconds=%.0f count=%d",
+                self._name,
+                self._silence_s,
+                self.silence_trips,
+            )
+            await self._drop_socket()
+
+    async def _replay_subscriptions(self) -> None:
+        for frame in list(self._subscriptions):
+            socket = self._socket
+            if socket is None:
+                raise ConnectionError("websocket closed")
+            await socket.send(json.dumps(frame))
+            await self._read_matching(_matcher_for(frame))
+
+    async def _read_matching(self, matcher: Callable[[dict[str, object]], bool]) -> None:
+        socket = self._socket
+        if socket is None:
+            raise ConnectionError("websocket closed")
+        async for message in socket:
+            self._note_activity()
+            payload = _object_payload(message)
+            if matcher(payload):
+                return
+            await self._data.put(payload)
+        raise ConnectionError("websocket closed before its response arrived")
+
+    async def _drop_socket(self) -> None:
+        self._connected = False
+        context, socket = self._context, self._socket
+        self._context = None
+        self._socket = None
+        if socket is not None:
+            close = getattr(socket, "close", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:
+                    log.debug("websocket close raised", exc_info=True)
+        if context is not None:
+            try:
+                await context.__aexit__(None, None, None)
+            except Exception:
+                log.debug("websocket context close raised", exc_info=True)
+
+    def _remember(self, frame: Mapping[str, object]) -> None:
+        method = frame.get("method")
+        if method not in _SUBSCRIPTION_METHODS:
+            return
+        kept = [item for item in self._subscriptions if item.get("method") != method]
+        kept.append(dict(frame))
+        self._subscriptions = kept
 
     async def send(
         self,
@@ -365,10 +718,12 @@ class WebsocketSession:
             try:
                 await socket.send(json.dumps(frame))
                 async with self._clock.timeout(_ACK_TIMEOUT_S):
-                    return await future
+                    ack = await future
             finally:
                 if self._waiter is not None and self._waiter[1] is future:
                     self._waiter = None
+            self._remember(frame)
+            return ack
 
     async def frames(self) -> AsyncIterator[object]:
         """Yield data frames in arrival order; end (or raise) when the socket does."""
@@ -382,14 +737,14 @@ class WebsocketSession:
             yield item
 
     async def aclose(self) -> None:
+        self._closed = True
+        self._stopped.set()
+        self._ready.set()
+        await self._drop_socket()
         if self._reader is not None:
             self._reader.cancel()
             await asyncio.gather(self._reader, return_exceptions=True)
             self._reader = None
-        if self._context is not None:
-            await self._context.__aexit__(None, None, None)
-            self._context = None
-            self._socket = None
 
 
 def _is_portal_ack(payload: dict[str, object]) -> bool:
@@ -444,9 +799,51 @@ class RoutedReadTransport:
         """The logs session's data frames (logsNotification payloads)."""
         return self._logs.frames()
 
+    def entry_block(self) -> str | None:
+        """Why new entries must wait, or None when both sockets are up and fresh."""
+        parts: list[str] = []
+        for name, session in (("pumpportal", self._portal), ("logs", self._logs)):
+            why = session.block_reason()
+            if why:
+                parts.append(f"{name} {why}")
+        if not parts:
+            return None
+        return ", ".join(parts)
+
+    def counter_text(self) -> str:
+        """Reconnect counters for the live-paper progress line."""
+        return (
+            f" portal_disconnects={self._portal.disconnects}"
+            f" portal_reconnects={self._portal.reconnects}"
+            f" logs_disconnects={self._logs.disconnects}"
+            f" logs_reconnects={self._logs.reconnects}"
+        )
+
     async def aclose(self) -> None:
         await self._portal.aclose()
         await self._logs.aclose()
+
+
+class FeedGate:
+    """Live-paper view of the two sockets. Bound once the transport exists."""
+
+    def __init__(self) -> None:
+        self._block: Callable[[], str | None] = lambda: None
+        self._counters: Callable[[], str] = lambda: ""
+
+    def bind(self, block: Callable[[], str | None], counters: Callable[[], str]) -> None:
+        self._block = block
+        self._counters = counters
+
+    def block_reason(self) -> str | None:
+        reason = self._block()
+        if reason is None:
+            return None
+        text = str(reason).strip()
+        return text or None
+
+    def counters(self) -> str:
+        return self._counters()
 
 
 class Arrival(NamedTuple):

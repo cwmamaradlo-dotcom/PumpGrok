@@ -17,6 +17,7 @@ import pytest
 
 from pumpgrok.core.ids import IdFactory
 from pumpgrok.core.risk_budget import RiskBudget
+from pumpgrok.datafeed.transport import FeedGate
 from pumpgrok.events.bus import EventBus
 from pumpgrok.events.constants import P1_LANE_CAP
 from pumpgrok.events.models import Event, EventKind
@@ -176,3 +177,30 @@ async def test_full_lane_is_logged_and_does_not_raise(
 
 async def _accept(event: Event) -> None:
     del event
+
+
+async def test_entries_pause_while_the_feed_is_down_and_resume(tmp_path: Path) -> None:
+    session, clock, store = _session(tmp_path)
+    gate = FeedGate()
+    held = {"reason": "pumpportal disconnected"}
+    gate.bind(lambda: held["reason"], lambda: "")
+    session._feed_gate = gate
+    session.push(Tick(ts=10.0, mint=_MINT, price_lamports=1_000_000))
+    session.push(Tick(ts=20.0, mint=_MINT, price_lamports=1_600_000))
+    await session.tick()
+    paused = [dict(row) for row in store.read(types=["JournalNote"], limit=None)]
+    assert any(
+        "entries paused: pumpportal disconnected" in json.dumps(row["payload"]) for row in paused
+    )
+    assert all(row["source"] == "paper" for row in paused)
+    assert not any(row["type"] == "FillRecorded" for row in store.read(limit=None))
+    held["reason"] = None  # type: ignore[assignment]
+    clock.advance_to(clock.now() + 21.0)
+    await session.tick()
+    rows = [dict(row) for row in store.read(limit=None)]
+    notes = [row for row in rows if row["type"] == "JournalNote"]
+    assert any("entries resumed" in json.dumps(row["payload"]) for row in notes)
+    fills = [row for row in rows if row["type"] == "FillRecorded"]
+    assert fills
+    assert all(row["source"] == "paper" for row in fills)
+    store.close()
