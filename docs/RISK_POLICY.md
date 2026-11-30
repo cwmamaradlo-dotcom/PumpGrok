@@ -49,7 +49,7 @@ R20 fixes the budget schema: nine keys, fractions of equity in `0..1`, the same 
 | `risk.drawdown_halt_fraction` | 0.15 | fraction of peak equity | REVIEW | q3; D6 | `drawdown_halt` (INV-R-06) |
 | `risk.max_open_positions` | 3 | count | REVIEW | vendor `RiskConfig.max_open_positions` (`vendor/grokbot-pumpfun/src/models.py:322`) | `max_open_positions` (INV-R-07) |
 | `risk.max_trades_per_day` | 20 | count | REVIEW | vendor `RiskConfig.max_trades_per_day` (`models.py:321`) | `max_trades_per_day` (INV-R-07) |
-| `risk.liquidity_floor_multiple` | 10 | multiple of order size | REVIEW | D6; R6. Order rejected when curve SOL reserve `S0 < 10 x size`; matches the existing RISK checklist "liquidity depth minimum 10-20x" (`agents/risk.md:49`) | `below_liquidity_floor` (INV-R-07) |
+| `risk.liquidity_floor_multiple` | 10 | multiple of order size | REVIEW | D6; R6. Order rejected when real curve SOL `S0 < 10 x size`. `S0` is `real_sol_reserves_lamports` (lamports actually deposited). Virtual SOL stays the price reserve and starts near 30 SOL. 20x is advisory only. A missing curve is `no_reserves`; a curve older than 10s is `data_unavailable`. Both carry `S0=` and `floor=` on `OrderRejected.detail`. Matches the RISK checklist "liquidity depth minimum 10-20x" (`agents/risk.md:49`) | `below_liquidity_floor` (INV-R-07) |
 | `risk.partial_fill_fraction` | 0.02 | fraction of pool liquidity | REVIEW | D6; R6. Full fill only when `size <= S0/50`; partial in `(S0/50, S0/10]`; above `S0/10` rejected; the slippage threshold is recomputed for the executed size (R38) | `tests/execution/test_paper_fill_model.py` |
 
 Engine constants that are not budget keys (home: `[risk.engine]` in `risk/limits.py`, docs/SAFETY_INVARIANTS.md Unverified item 10):
@@ -74,7 +74,7 @@ Engine constants that are not budget keys (home: `[risk.engine]` in `risk/limits
 | `safety.thresholds.*` | per docs/TOOL_CATALOG.md:245-249 | mixed | REVIEW | ten-check list `agents/risk.md:40-49` | `safety.score_report` tests (n3) |
 | `signal.require_llm` | false | bool | REVIEW | paper evaluation continues on rule-based scoring when x.ai is down; `true` makes the desk observe-only for buys without the LLM (replay never falls back, R27) | INV-R-34 |
 
-Derived consequence the human must accept with the conservative posture: with 10 SOL equity the per-order size is 0.2 SOL, so a full fill needs a curve with at least 10 SOL of virtual reserve and the desk will see many partial fills and `below_liquidity_floor` rejections on the youngest curves. That is intended (fewer, cleaner trades); the daily report's "Rejected signals" section (docs/design/paper-engine.md:843) makes the rate visible.
+Derived consequence the human must accept with the conservative posture: with 10 SOL equity the per-order size is 0.2 SOL, so a full fill needs at least 2 SOL of real curve SOL (10 times size) and the desk will see many `below_liquidity_floor` rejections on the youngest curves. That is intended (fewer, cleaner trades); the daily report's "Rejected signals" section (docs/design/paper-engine.md:843) makes the rate visible. 0.0236 SOL (23_600_000 lamports) is an early real deposit or one trade's `sol_amount`, not the virtual price reserve. The logs feed used to publish only virtual SOL as observation `S`; ticks, the reserves cache, the signal wait, and this floor now all measure real SOL lamports. Price and fill math still use virtual SOL.
 
 ### 2.3 What a limit breach looks like
 

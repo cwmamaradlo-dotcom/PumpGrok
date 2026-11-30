@@ -197,6 +197,10 @@ class LogsFeed:
             return
         occurred_at = self._clock.utc_iso()
         if isinstance(event, TradeEvent):
+            # s_lamports stays virtual SOL so the price is the constant product.
+            # real_sol_lamports is the liquidity quantity (real_sol_reserves).
+            # A trade's sol_amount is not a reserve; using it as S yields figures
+            # like 0.0236 SOL on a curve whose virtual reserve is still ~30 SOL.
             observation = CurveObservation(
                 mint=event.mint,
                 ts_utc=occurred_at,
@@ -204,6 +208,7 @@ class LogsFeed:
                 t_units=event.virtual_token_reserves,
                 complete=False,
                 source="rpc",
+                real_sol_lamports=event.real_sol_reserves,
             )
             try:
                 observation.validate()

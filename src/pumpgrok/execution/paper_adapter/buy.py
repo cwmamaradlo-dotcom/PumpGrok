@@ -13,11 +13,20 @@ from pumpgrok.core.idempotency import exec_place_key
 from pumpgrok.execution.curve_math import buy_out, impact_buy
 from pumpgrok.execution.deposits import opening_deposit_writer
 from pumpgrok.execution.entry_hook import EntryDenied, EntryPolicy, entry_provenance
-from pumpgrok.execution.paper_adapter.models import CurveSnapshot, _BuyConfirmed, _BuyQuote
+from pumpgrok.execution.paper_adapter.models import (
+    CurveSnapshot,
+    PriceSource,
+    _BuyConfirmed,
+    _BuyQuote,
+    liquidity_sol_lamports,
+)
 from pumpgrok.risk.engine import RiskDecision, order_hash_for
 from pumpgrok.tools.onchain.curve_layout import buy_curve_refusal, stamp_pending_layout
 
 log = logging.getLogger(__name__)
+
+# A reserves reading older than this is not a price. Matches the live source default.
+RESERVE_FRESH_S = 10.0
 
 
 def _logged_buy_refusal(
@@ -84,6 +93,7 @@ class _BuyMixin:
         _last_reserves: dict[str, tuple[int, int]]
         _latency_done: set[str]
         _owned_order: dict[object, str]
+        _price: PriceSource | None
         _risk: RiskEngine
         _source: Literal["paper", "replay", "manual"]
         _store: LedgerStore
@@ -255,6 +265,8 @@ class _BuyMixin:
         creator: str | None,
         ledger_source: str,
         correlation_id: str,
+        curve: CurveSnapshot | None = None,
+        denial: str | None = None,
     ) -> RiskDecision:
         """ACCEPTED risk gate bound to this order; refused orders raise here."""
         order_hash = order_hash_for(request)
@@ -270,11 +282,24 @@ class _BuyMixin:
         if decision.order_hash != order_hash:
             raise RuntimeError("risk decision is not bound to this order")
         if not decision.passed:
+            reason = decision.reason
+            detail = self._risk_refusal_detail(reason, request, curve)
+            if denial is not None and reason in {"no_reserves", "below_liquidity_floor"}:
+                reason = "data_unavailable"
+                detail = denial
+            else:
+                stale = self._stale_reading(request.mint, curve)
+                if stale is not None and reason in {"no_reserves", "below_liquidity_floor"}:
+                    reason = "data_unavailable"
+                    detail = (
+                        f"stale curve "
+                        f"{self._reserve_detail(stale, int(request.size_lamports or 0))}"
+                    )
             raise await self._reject(
                 request,
                 decision.decision_id,
-                decision.reason,
-                "risk refused",
+                reason,
+                detail,
                 stage="ACCEPTED",
                 source=ledger_source,
                 correlation_id=correlation_id,
@@ -304,17 +329,61 @@ class _BuyMixin:
                 ) from None
         else:
             curve0 = await self._read_curve(request.mint)
+        return await self._finish_curve(
+            request, curve0, ledger_source=ledger_source, correlation_id=correlation_id
+        )
+
+    async def _require_fresh_curve(
+        self,
+        request: OrderRequest,
+        curve0: CurveSnapshot | None,
+        *,
+        ledger_source: str,
+        correlation_id: str,
+    ) -> CurveSnapshot:
+        """Refuse a missing or stale buy curve. Runs after RISK so a kill still wins."""
+        size = int(request.size_lamports or 0)
         if curve0 is None:
+            stale = self._peek_curve(request.mint)
+            if stale is not None:
+                detail = f"stale curve {self._reserve_detail(stale, size)}"
+                reason = "data_unavailable"
+            else:
+                detail = f"mint={request.mint} {self._reserve_detail(None, size)}"
+                reason = "no_reserves"
             raise await self._reject(
                 request,
                 request.decision_id,
-                "no_reserves",
-                f"mint={request.mint}",
+                reason,
+                detail,
                 stage="ACCEPTED",
                 source=ledger_source,
                 correlation_id=correlation_id,
             )
-        # The source gate prices entries only: a stop-loss sell must still fill (INV-R-16).
+        if request.side is Side.BUY and self._reserves_are_stale(curve0):
+            raise await self._reject(
+                request,
+                request.decision_id,
+                "data_unavailable",
+                f"stale curve {self._reserve_detail(curve0, size)}",
+                stage="ACCEPTED",
+                source=ledger_source,
+                correlation_id=correlation_id,
+            )
+        return curve0
+
+    async def _finish_curve(
+        self,
+        request: OrderRequest,
+        curve0: CurveSnapshot | None,
+        *,
+        ledger_source: str,
+        correlation_id: str,
+    ) -> CurveSnapshot:
+        """Freshness, source gate, and graduation. The source gate is buys only."""
+        curve0 = await self._require_fresh_curve(
+            request, curve0, ledger_source=ledger_source, correlation_id=correlation_id
+        )
         if request.side is Side.BUY:
             refusal = _logged_buy_refusal(curve0, self._entry_policy, ledger_source)
             if refusal is not None:
@@ -339,6 +408,101 @@ class _BuyMixin:
             )
         return curve0
 
+    def _reserve_detail(self, curve: CurveSnapshot | None, size_lamports: int) -> str:
+        s0 = "missing" if curve is None else str(liquidity_sol_lamports(curve))
+        return f"S0={s0} floor={self._floor(size_lamports)}"
+
+    def _reserves_are_stale(self, curve: CurveSnapshot) -> bool:
+        # Fixture ticks keep their event time. Replay advances the clock
+        # through confirmation, so a fixture age is not a stale live read.
+        if curve.source == "fixture" or curve.ts is None:
+            return False
+        return self._clock.now() - curve.ts > RESERVE_FRESH_S
+
+    def _risk_refusal_detail(
+        self, reason: str, request: OrderRequest, curve: CurveSnapshot | None
+    ) -> str:
+        if reason == "no_reserves":
+            return self._reserve_detail(None, int(request.size_lamports or 0))
+        if reason == "below_liquidity_floor":
+            return self._reserve_detail(curve, int(request.size_lamports or 0))
+        return "risk refused"
+
+    def _stale_reading(self, mint: str, curve: CurveSnapshot | None) -> CurveSnapshot | None:
+        """A stored curve that is too old to measure, or None when the read is fresh."""
+        if curve is None:
+            return self._peek_curve(mint)
+        if self._reserves_are_stale(curve):
+            return curve
+        return None
+
+    def _peek_curve(self, mint: str) -> CurveSnapshot | None:
+        source = self._price
+        peek = getattr(source, "peek", None)
+        if not callable(peek):
+            return None
+        found = peek(mint)
+        if isinstance(found, CurveSnapshot) or found is None:
+            return found
+        return None
+
+    async def _buy_curve_first(
+        self, request: OrderRequest
+    ) -> tuple[CurveSnapshot | None, bool, str | None]:
+        """Read a buy curve before RISK so a fresh read fills the reserves cache.
+
+        Returns ``(snapshot, already_read, entry_denial)``. A sell is not read
+        here. Refusals wait until after RISK, so a kill still wins.
+        """
+        if request.side is not Side.BUY:
+            return None, False, None
+        try:
+            return await self._read_entry_curve(request.mint), True, None
+        except EntryDenied as denied:
+            return None, True, denied.detail
+
+    async def _accept_curve(
+        self,
+        request: OrderRequest,
+        *,
+        seat: str | None,
+        exit_reason: str | None,
+        creator: str | None,
+        ledger_source: str,
+        correlation_id: str,
+    ) -> tuple[RiskDecision, CurveSnapshot]:
+        """RISK after a buy curve read. A kill still beats a stale or missing curve."""
+        curve0, already, denial = await self._buy_curve_first(request)
+        decision = await self._order_risk_decision(
+            request,
+            seat=seat,
+            exit_reason=exit_reason,
+            creator=creator,
+            ledger_source=ledger_source,
+            correlation_id=correlation_id,
+            curve=curve0,
+            denial=denial,
+        )
+        if denial is not None:
+            raise await self._reject(
+                request,
+                request.decision_id,
+                "data_unavailable",
+                denial,
+                stage="ACCEPTED",
+                source=ledger_source,
+                correlation_id=correlation_id,
+            )
+        if not already:
+            curve0 = await self._order_curve(
+                request, ledger_source=ledger_source, correlation_id=correlation_id
+            )
+        else:
+            curve0 = await self._finish_curve(
+                request, curve0, ledger_source=ledger_source, correlation_id=correlation_id
+            )
+        return decision, curve0
+
     async def _place_order(
         self,
         request: OrderRequest,
@@ -357,16 +521,11 @@ class _BuyMixin:
             if isinstance(repeated, Fill):
                 return repeated
             raise repeated
-        decision = await self._order_risk_decision(
+        decision, curve0 = await self._accept_curve(
             request,
             seat=seat,
             exit_reason=exit_reason,
             creator=creator,
-            ledger_source=ledger_source,
-            correlation_id=correlation_id,
-        )
-        curve0 = await self._order_curve(
-            request,
             ledger_source=ledger_source,
             correlation_id=correlation_id,
         )
@@ -404,12 +563,13 @@ class _BuyMixin:
     ) -> _BuyQuote:
         """Liquidity floor plus the decision-reserve fill math; refusals raise here."""
         size = decision_size
-        if curve0.s_lamports < self._floor(size):
+        s0 = liquidity_sol_lamports(curve0)
+        if s0 < self._floor(size):
             raise await self._reject(
                 request,
                 request.decision_id,
                 "below_liquidity_floor",
-                f"S0={curve0.s_lamports} floor={self._floor(size)}",
+                f"S0={s0} floor={self._floor(size)}",
                 stage="ACCEPTED",
                 source=ledger_source,
                 correlation_id=correlation_id,

@@ -7,7 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, NamedTuple, Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from pumpgrok.core.errors import OrderRejectedError, OrderUnknownError
 from pumpgrok.ledger.reducer import PositionView
@@ -29,6 +29,24 @@ class CurveSnapshot(BaseModel):
     # Recorded time of the reading (fixture tick time). None for a live read, which is
     # priced at the moment it is taken.
     ts: float | None = None
+    # Real SOL deposited on the curve, in lamports. The liquidity floor uses this.
+    # None means the record has no separate real figure: fixture ``S`` is both the
+    # virtual price reserve and the recorded liquidity. Live reads always set it.
+    real_sol_lamports: int | None = Field(default=None, exclude=True)
+
+
+def liquidity_sol_lamports(curve: CurveSnapshot) -> int:
+    """SOL lamports the liquidity floor measures.
+
+    Live curves use ``real_sol_reserves_lamports``. A fixture tick that never
+    recorded a separate real reserve uses ``s_lamports`` (replay stores the
+    same integer as both). Price and fill math keep using virtual
+    ``s_lamports`` and ``t_units``.
+    """
+    real = curve.real_sol_lamports
+    if isinstance(real, int) and not isinstance(real, bool) and real >= 0:
+        return real
+    return curve.s_lamports
 
 
 class PriceSource(Protocol):

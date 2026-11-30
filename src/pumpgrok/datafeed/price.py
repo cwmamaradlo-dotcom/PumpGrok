@@ -16,7 +16,7 @@ from typing import Final
 
 from pumpgrok.datafeed.events import CurveObservation, CurveTick, GapEvent
 from pumpgrok.events.sources import SourceStatus, SourceSupervisor
-from pumpgrok.execution.paper_adapter.models import CurveSnapshot
+from pumpgrok.execution.paper_adapter.models import CurveSnapshot, liquidity_sol_lamports
 from pumpgrok.replay.clock import Clock, parse_ts_utc
 from pumpgrok.tools.onchain.curve_layout import CurveProvenance, rpc_curve_price_allowed
 
@@ -149,14 +149,7 @@ class LivePriceSource:
             or observation.source != LIVE_SOURCE
         ):
             return None
-        snapshot = CurveSnapshot(
-            mint=observation.mint,
-            s_lamports=observation.s_lamports,
-            t_units=observation.t_units,
-            complete=observation.complete,
-            source=LIVE_SOURCE,
-            ts=stamp,
-        )
+        snapshot = _snapshot(observation, stamp)
         if self._observer is not None:
             try:
                 self._observer(snapshot)
@@ -164,6 +157,30 @@ class LivePriceSource:
                 self.observer_failures += 1
                 log.exception("live price observer failed; admission unchanged")
         return snapshot
+
+    def peek(self, mint: str) -> CurveSnapshot | None:
+        """Latest stored snapshot, including one past ``max_age_s``.
+
+        ``curve`` hides a stale row. Callers that must tell "never seen" from
+        "seen but stale" read this and check the age themselves.
+        """
+        current = self._observations.get(mint)
+        if current is None:
+            return None
+        stamp, observation, _generation = current
+        return _snapshot(observation, stamp)
+
+
+def _snapshot(observation: CurveObservation, stamp: float) -> CurveSnapshot:
+    return CurveSnapshot(
+        mint=observation.mint,
+        s_lamports=observation.s_lamports,
+        t_units=observation.t_units,
+        complete=observation.complete,
+        source=LIVE_SOURCE,
+        ts=stamp,
+        real_sol_lamports=observation.real_sol_lamports,
+    )
 
 
 class ReservesCache:
@@ -183,17 +200,24 @@ class ReservesCache:
         return len(self._entries)
 
     def observe(self, snapshot: CurveSnapshot) -> None:
-        """Record the reserves of a snapshot the live source is returning."""
-        self.store(snapshot.mint, snapshot.s_lamports, snapshot.t_units)
+        """Record real SOL for the liquidity floor.
+
+        Virtual ``s_lamports`` stays on the snapshot for pricing. The cache
+        stores real SOL when the snapshot has it, otherwise the recorded
+        fixture ``S``. Zero real SOL is a measurement, not a missing read.
+        """
+        self.store(snapshot.mint, liquidity_sol_lamports(snapshot), snapshot.t_units)
 
     def store(self, mint: str, s_lamports: int, t_units: int) -> None:
         if (
-            type(s_lamports) is not int
-            or s_lamports <= 0
-            or type(t_units) is not int
+            isinstance(s_lamports, bool)
+            or not isinstance(s_lamports, int)
+            or s_lamports < 0
+            or isinstance(t_units, bool)
+            or not isinstance(t_units, int)
             or t_units <= 0
         ):
-            raise ValueError("reserves must be positive integers")
+            raise ValueError("reserves must be integer token units and non-negative SOL")
         self._entries[mint] = (s_lamports, t_units)
         self._entries.move_to_end(mint)
         while len(self._entries) > self._capacity:

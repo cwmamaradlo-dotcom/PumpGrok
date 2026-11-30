@@ -91,12 +91,23 @@ DatafeedEvent = CurveTick | GapEvent | TokenCreated | Migrated | TradeSeen | Mar
 
 @dataclass(frozen=True)
 class CurveObservation:
+    """One curve reading.
+
+    ``s_lamports`` is virtual SOL, the constant-product price reserve. It
+    starts near 30 SOL (30_000_000_000 lamports). ``real_sol_lamports`` is
+    ``real_sol_reserves_lamports``: SOL actually deposited, integer lamports.
+    0.0236 SOL (23_600_000 lamports) is an early real deposit or a trade's
+    ``sol_amount``, not virtual SOL. The liquidity floor and the strategy
+    wait use real SOL. Price and fills use virtual SOL.
+    """
+
     mint: str
     ts_utc: str
     s_lamports: int
     t_units: int
     complete: bool
     source: str
+    real_sol_lamports: int | None = None
 
     def validate(self) -> float:
         """Validate without coercion and return the UTC observation time."""
@@ -119,6 +130,9 @@ class CurveObservation:
             raise ValueError("token reserves must be a positive integer")
         if type(self.complete) is not bool:
             raise ValueError("complete must be a boolean")
+        real = self.real_sol_lamports
+        if real is not None and (isinstance(real, bool) or not isinstance(real, int) or real < 0):
+            raise ValueError("real SOL reserves must be a non-negative integer")
         return epoch
 
     def replay_tick(self) -> dict[str, str | int | bool]:

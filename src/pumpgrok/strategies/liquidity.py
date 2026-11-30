@@ -1,11 +1,19 @@
 """Signal-side liquidity gate. The floor number comes from the risk budget.
 
-RISK refuses a buy when curve SOL (reserve 0) is below
-``liquidity_floor_multiple * order size``. This module applies that same
-product so a strategy can wait instead of emitting a signal RISK will
-reject. It does not replace the risk check. An optional margin, in basis
-points of the floor, makes the signal stricter than RISK. Zero margin
-matches the floor exactly.
+RISK refuses a buy when real curve SOL is below
+``liquidity_floor_multiple * order size`` (the multiple stays 10). This
+module applies that same product so a strategy can wait instead of emitting
+a signal RISK will reject. It does not replace the risk check. An optional
+margin, in basis points of the floor, makes the signal stricter than RISK.
+Zero margin matches the floor exactly.
+
+Units: liquidity SOL is ``real_sol_reserves_lamports``, an integer number of
+lamports. Virtual SOL (the constant-product price reserve) starts near
+30 SOL, 30_000_000_000 lamports. 0.0236 SOL is 23_600_000 lamports: that is
+an early real deposit or a trade's ``sol_amount``, not virtual SOL. The
+logs feed used to publish only virtual SOL as ``S``, so a tick built from
+that field could not be compared with real liquidity. ``Tick.sol_lamports``,
+the reserves cache, and the risk floor now all use real SOL lamports.
 """
 
 from __future__ import annotations

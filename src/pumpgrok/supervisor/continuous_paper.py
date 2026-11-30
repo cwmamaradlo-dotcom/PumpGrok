@@ -88,11 +88,27 @@ def _reserve(value: object) -> int | None:
     return value
 
 
+def _measured_sol(real: object, virtual: int) -> int | None:
+    """Real SOL lamports for the liquidity floor, or recorded ``S`` when absent.
+
+    Zero real SOL is a measurement. A non-integer or negative real figure
+    drops the tick. Virtual SOL is only the fallback for fixture ticks that
+    never recorded a separate real reserve.
+    """
+    if real is None:
+        return virtual
+    if type(real) is not int or real < 0 or real > _MAX_RESERVE:
+        return None
+    return real
+
+
 def tick_from_event(event: Event) -> Tick | None:
     """One strategy tick from a curve event, or None when the payload is unusable.
 
-    Token names and other text on the frame are ignored. Reserves must be
-    positive integers inside a hard cap; anything else is dropped.
+    Token names and other text on the frame are ignored. ``S`` is virtual
+    SOL and prices the tick. ``sol_lamports`` is real SOL when the payload
+    carries ``real_sol_lamports``, otherwise the recorded ``S`` (fixtures
+    store one integer for both). A trade ``sol_amount`` is not a reserve.
     """
     payload = event.payload if str(event.kind) == "curve_tick" else None
     if not isinstance(payload, Mapping):
@@ -111,7 +127,10 @@ def tick_from_event(event: Event) -> Tick | None:
         return None
     if price <= 0:
         return None
-    return Tick(ts=ts, mint=mint, price_lamports=price, sol_lamports=sol)
+    measured = _measured_sol(payload.get("real_sol_lamports"), sol)
+    if measured is None:
+        return None
+    return Tick(ts=ts, mint=mint, price_lamports=price, sol_lamports=measured)
 
 
 def tick_from_observation(observation: CurveObservation) -> Tick | None:
@@ -127,7 +146,10 @@ def tick_from_observation(observation: CurveObservation) -> Tick | None:
         ts = parse_ts_utc(observation.ts_utc)
     except (ValueError, OverflowError, OSError):
         return None
-    return Tick(ts=ts, mint=observation.mint, price_lamports=price, sol_lamports=sol)
+    measured = _measured_sol(observation.real_sol_lamports, sol)
+    if measured is None:
+        return None
+    return Tick(ts=ts, mint=observation.mint, price_lamports=price, sol_lamports=measured)
 
 
 class TickInbox:

@@ -51,7 +51,7 @@ EXPECTED_LITERAL_SITES: dict[str, list[tuple[int, tuple[str, ...]]]] = {
     "pumpgrok/execution/__init__.py": [(43, NARROW)],
     "pumpgrok/execution/paper_factory.py": [(129, NARROW), (170, NARROW)],
     "pumpgrok/execution/paper_adapter/adapter.py": [(60, NARROW)],
-    "pumpgrok/execution/paper_adapter/buy.py": [(88, NARROW)],
+    "pumpgrok/execution/paper_adapter/buy.py": [(98, NARROW)],
     "pumpgrok/execution/paper_adapter/marks.py": [(63, NARROW)],
     "pumpgrok/tools/portfolio/ledger_read.py": [(30, NARROW)],
     "pumpgrok/tools/portfolio/ledger_write.py": [(38, NARROW)],
