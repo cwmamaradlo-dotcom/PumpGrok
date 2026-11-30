@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from pumpgrok.core.adapter import Quote, Side, SimulationResult
 from pumpgrok.core.errors import OrderRejectedError
 from pumpgrok.execution.curve_math import buy_out, impact_buy, impact_sell, sell_out, spot
+from pumpgrok.execution.paper_adapter.models import liquidity_sol_lamports
 
 if TYPE_CHECKING:
     from pumpgrok.core.ids import Clock, IdFactory
@@ -99,8 +100,9 @@ class _QuoteMixin:
             size = int(size_lamports or 0)
             if size <= 0:
                 return self._sim_reject("invalid_size", curve.s_lamports, size)
-            if curve.s_lamports < self._floor(size):
-                return self._sim_reject("below_liquidity_floor", curve.s_lamports, size)
+            s0 = liquidity_sol_lamports(curve)
+            if s0 < self._floor(size):
+                return self._sim_reject("below_liquidity_floor", s0, size)
             filled = min(size, self._fill_cap(curve.s_lamports))
             out = buy_out(curve.s_lamports, curve.t_units, filled - self._fees.venue_fee(filled))
             return SimulationResult(

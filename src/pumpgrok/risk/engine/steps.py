@@ -547,9 +547,10 @@ class _EngineSteps:
         if not ctx.is_buy:
             return
         assert ctx.final_size is not None
+        floor = int(self._budget.liquidity_floor_multiple) * ctx.final_size
         reserves = self._get_reserves(ctx.order.mint) if self._get_reserves else None
         if reserves is None:
-            raise _Fail("below_liquidity_floor", "no curve reserves")
-        floor = int(self._budget.liquidity_floor_multiple) * ctx.final_size
+            ctx.mark("below_liquidity_floor", "fail")
+            raise _Fail("no_reserves", f"no curve reserves S0=missing floor={floor}")
         if reserves[0] < floor:
             raise _Fail("below_liquidity_floor", f"S0={reserves[0]} floor={floor}")

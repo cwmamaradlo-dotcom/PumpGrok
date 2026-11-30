@@ -152,6 +152,11 @@ class StrategyContext:
     tape: tuple[Any, ...] = field(default_factory=tuple)
     params: dict[str, Any] = field(default_factory=dict)
     now: float = 0.0
+    # When set, a buy signal waits until curve SOL meets this RISK multiple
+    # times ``order_size_lamports``, plus ``liquidity_margin_bps``.
+    liquidity_floor_multiple: int | None = None
+    order_size_lamports: int | None = None
+    liquidity_margin_bps: int = 0
 
 
 @runtime_checkable

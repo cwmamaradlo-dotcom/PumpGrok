@@ -29,6 +29,7 @@ from pumpgrok.replay.fixtures import event_epoch, load_dataset
 from pumpgrok.replay.rng import make_rng
 from pumpgrok.risk.engine import RiskEngine
 from pumpgrok.risk.limits import EngineLimits
+from pumpgrok.strategies.liquidity import signal_floor_lamports
 from pumpgrok.strategies.momentum_breakout import MomentumBreakoutStrategy
 from pumpgrok.strategies.tape import Tick
 from pumpgrok.supervisor import live_paper
@@ -106,11 +107,13 @@ async def test_interleaved_mints_enter_or_journal_the_reason(tmp_path: Path) -> 
     session, _clock, store = _session(tmp_path)
     # Other mint's later stamp lands before the smoke mint's breakout. A global
     # watermark drops the breakout. Per-mint ordering keeps it.
-    session.push(Tick(ts=10.0, mint=_MINT, price_lamports=1_000_000))
-    session.push(Tick(ts=30.0, mint=_OTHER, price_lamports=1_000_000))
-    session.push(Tick(ts=20.0, mint=_MINT, price_lamports=1_600_000))
-    session.push(Tick(ts=40.0, mint=_OTHER, price_lamports=1_600_000))
-    session.push(Tick(ts=5.0, mint=_MINT, price_lamports=5_000_000))
+    # Curve SOL is far above the risk floor so the breakout is allowed to signal.
+    deep = 1_000_000_000
+    session.push(Tick(ts=10.0, mint=_MINT, price_lamports=1_000_000, sol_lamports=deep))
+    session.push(Tick(ts=30.0, mint=_OTHER, price_lamports=1_000_000, sol_lamports=deep))
+    session.push(Tick(ts=20.0, mint=_MINT, price_lamports=1_600_000, sol_lamports=deep))
+    session.push(Tick(ts=40.0, mint=_OTHER, price_lamports=1_600_000, sol_lamports=deep))
+    session.push(Tick(ts=5.0, mint=_MINT, price_lamports=5_000_000, sol_lamports=deep))
     await session.tick()
     rows = [dict(row) for row in store.read(limit=None)]
     assert {str(row["source"]) for row in rows} == {"paper"}
@@ -179,14 +182,57 @@ async def _accept(event: Event) -> None:
     del event
 
 
+async def test_thin_breakout_waits_then_fills_above_the_floor(tmp_path: Path) -> None:
+    session, clock, store = _session(tmp_path)
+    multiple = int(session._budget.liquidity_floor_multiple)
+    size = int(session._risk._limits.min_trade_lamports)
+    floor = signal_floor_lamports(multiple, size)
+    assert floor == multiple * size
+    held = {"sol": floor - 1}
+
+    def reserves(mint: str) -> tuple[int, int] | None:
+        if mint == _MINT:
+            return (held["sol"], 10**15)
+        return None
+
+    session._risk._get_reserves = reserves
+    session.push(Tick(ts=10.0, mint=_MINT, price_lamports=1_000_000, sol_lamports=held["sol"]))
+    session.push(Tick(ts=20.0, mint=_MINT, price_lamports=1_600_000, sol_lamports=held["sol"]))
+    await session.tick()
+    early = [dict(row) for row in store.read(limit=None)]
+    assert not any(row["type"] in {"OrderPlaced", "OrderRejected", "FillRecorded"} for row in early)
+    assert session.waiting_for_liquidity >= 1
+    assert _MINT not in session._strategies["momentum_breakout"]._fired
+    waiting_notes = [
+        row
+        for row in early
+        if row["type"] == "JournalNote" and "waiting_for_liquidity" in json.dumps(row["payload"])
+    ]
+    assert waiting_notes == []
+    held["sol"] = floor
+    clock.advance_to(clock.now() + 21.0)
+    session.push(Tick(ts=30.0, mint=_MINT, price_lamports=1_600_000, sol_lamports=floor))
+    await session.tick()
+    rows = [dict(row) for row in store.read(limit=None)]
+    fills = [row for row in rows if row["type"] == "FillRecorded"]
+    assert fills
+    assert all(row["source"] == "paper" for row in fills)
+    assert not any(
+        row["type"] == "OrderRejected" and "below_liquidity_floor" in json.dumps(row["payload"])
+        for row in rows
+    )
+    store.close()
+
+
 async def test_entries_pause_while_the_feed_is_down_and_resume(tmp_path: Path) -> None:
     session, clock, store = _session(tmp_path)
     gate = FeedGate()
     held = {"reason": "pumpportal disconnected"}
     gate.bind(lambda: held["reason"], lambda: "")
     session._feed_gate = gate
-    session.push(Tick(ts=10.0, mint=_MINT, price_lamports=1_000_000))
-    session.push(Tick(ts=20.0, mint=_MINT, price_lamports=1_600_000))
+    deep = 1_000_000_000
+    session.push(Tick(ts=10.0, mint=_MINT, price_lamports=1_000_000, sol_lamports=deep))
+    session.push(Tick(ts=20.0, mint=_MINT, price_lamports=1_600_000, sol_lamports=deep))
     await session.tick()
     paused = [dict(row) for row in store.read(types=["JournalNote"], limit=None)]
     assert any(

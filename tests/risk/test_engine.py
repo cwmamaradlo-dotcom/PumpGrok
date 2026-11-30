@@ -652,7 +652,7 @@ def test_below_liquidity_floor_rejects(tmp_path: Path) -> None:
         _assert_first_failure(decision, "below_liquidity_floor")
         noreserve = _engine(store, clock, get_reserves=lambda _mint: None)
         missing = noreserve.check(_buy(clock, ids), seat="bot-04-sniper")
-        _assert_first_failure(missing, "below_liquidity_floor")
+        assert missing.reason == "no_reserves"
     finally:
         store.close()
 

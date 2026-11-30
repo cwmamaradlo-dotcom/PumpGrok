@@ -47,6 +47,7 @@ from pumpgrok.risk.engine import RiskEngine
 from pumpgrok.risk.limits import EngineLimits
 from pumpgrok.strategies.allocation import Allocation, AllocationError
 from pumpgrok.strategies.base import Intent, StrategyContext
+from pumpgrok.strategies.liquidity import sol_meets_liquidity_floor
 from pumpgrok.strategies.tape import Tick
 from pumpgrok.supervisor.exit_rules import ExitRules
 from pumpgrok.supervisor.intent_router import IntentRouter
@@ -87,11 +88,27 @@ def _reserve(value: object) -> int | None:
     return value
 
 
+def _measured_sol(real: object, virtual: int) -> int | None:
+    """Real SOL lamports for the liquidity floor, or recorded ``S`` when absent.
+
+    Zero real SOL is a measurement. A non-integer or negative real figure
+    drops the tick. Virtual SOL is only the fallback for fixture ticks that
+    never recorded a separate real reserve.
+    """
+    if real is None:
+        return virtual
+    if type(real) is not int or real < 0 or real > _MAX_RESERVE:
+        return None
+    return real
+
+
 def tick_from_event(event: Event) -> Tick | None:
     """One strategy tick from a curve event, or None when the payload is unusable.
 
-    Token names and other text on the frame are ignored. Reserves must be
-    positive integers inside a hard cap; anything else is dropped.
+    Token names and other text on the frame are ignored. ``S`` is virtual
+    SOL and prices the tick. ``sol_lamports`` is real SOL when the payload
+    carries ``real_sol_lamports``, otherwise the recorded ``S`` (fixtures
+    store one integer for both). A trade ``sol_amount`` is not a reserve.
     """
     payload = event.payload if str(event.kind) == "curve_tick" else None
     if not isinstance(payload, Mapping):
@@ -110,7 +127,10 @@ def tick_from_event(event: Event) -> Tick | None:
         return None
     if price <= 0:
         return None
-    return Tick(ts=ts, mint=mint, price_lamports=price)
+    measured = _measured_sol(payload.get("real_sol_lamports"), sol)
+    if measured is None:
+        return None
+    return Tick(ts=ts, mint=mint, price_lamports=price, sol_lamports=measured)
 
 
 def tick_from_observation(observation: CurveObservation) -> Tick | None:
@@ -126,7 +146,10 @@ def tick_from_observation(observation: CurveObservation) -> Tick | None:
         ts = parse_ts_utc(observation.ts_utc)
     except (ValueError, OverflowError, OSError):
         return None
-    return Tick(ts=ts, mint=observation.mint, price_lamports=price)
+    measured = _measured_sol(observation.real_sol_lamports, sol)
+    if measured is None:
+        return None
+    return Tick(ts=ts, mint=observation.mint, price_lamports=price, sol_lamports=measured)
 
 
 class TickInbox:
@@ -222,6 +245,7 @@ class PaperSession:
         seat_cadences: Mapping[str, float] | None = None,
         seed: int = 0,
         feed_gate: FeedGate | None = None,
+        liquidity_margin_bps: int = 0,
     ) -> None:
         self._store = store
         self._clock = clock
@@ -236,6 +260,11 @@ class PaperSession:
         self._skip_seq = 0
         self._feed_gate = feed_gate
         self._entries_held = False
+        margin = liquidity_margin_bps
+        if isinstance(margin, bool) or not isinstance(margin, int) or margin < 0:
+            margin = 0
+        self._liquidity_margin_bps = margin
+        self.waiting_for_liquidity = 0
         merged = {key: dict(value) for key, value in _DEFAULT_PARAMS.items()}
         for key, value in (params or {}).items():
             merged.setdefault(key, {}).update(value)
@@ -363,18 +392,68 @@ class PaperSession:
             self._last_by_mint.popitem(last=False)
         return True
 
+    def _signal_buy_size(self) -> int:
+        """Buy size RISK will see for a sub-minimum strategy stub.
+
+        The baselines ask for 0.001 SOL. ``_sized`` lifts that to the risk
+        minimum, then caps it. The liquidity floor is that size times the
+        budget multiple, so the signal uses the same product.
+        """
+        equity = self._budget.paper_equity_lamports
+        trade_cap = int(self._budget.max_trade_fraction * equity)
+        token_cap = int(self._budget.max_token_fraction * equity)
+        cap = trade_cap if trade_cap < token_cap else token_cap
+        minimum = int(self._risk._limits.min_trade_lamports)
+        if cap < minimum:
+            return 0
+        return minimum
+
+    def _below_liquidity(self, tick: Tick) -> bool:
+        """True when this tick measures curve SOL under the signal floor."""
+        sol = getattr(tick, "sol_lamports", None)
+        if sol is None:
+            return False
+        return not sol_meets_liquidity_floor(
+            sol,
+            multiple=int(self._budget.liquidity_floor_multiple),
+            size_lamports=self._signal_buy_size(),
+            margin_bps=self._liquidity_margin_bps,
+        )
+
+    def _note_liquidity_wait(self, strategy: Any) -> None:
+        total = getattr(strategy, "waiting_for_liquidity", 0)
+        if isinstance(total, bool) or not isinstance(total, int):
+            return
+        if total <= self.waiting_for_liquidity:
+            return
+        self.waiting_for_liquidity = total
+        if total == 1 or total % _LOG_EVERY == 0:
+            log.info("waiting_for_liquidity count=%d", total)
+
     def _intents_for(self, tick: Tick) -> list[Intent]:
         tape = tuple(self._ticks)
         found: list[Intent] = []
+        size = self._signal_buy_size()
         for strategy_id, strategy in self._strategies.items():
             strategy.on_tick(tick)
             context = StrategyContext(
                 tape=tape,
                 params=dict(self._params.get(strategy_id, {})),
                 now=tick.ts,
+                liquidity_floor_multiple=int(self._budget.liquidity_floor_multiple),
+                order_size_lamports=size,
+                liquidity_margin_bps=self._liquidity_margin_bps,
             )
             intent = strategy.decide(context)
-            prepared = None if intent is None else self._prepare(intent, strategy_id)
+            self._note_liquidity_wait(strategy)
+            if intent is None:
+                continue
+            if self._below_liquidity(tick):
+                self.waiting_for_liquidity += 1
+                if self.waiting_for_liquidity == 1 or self.waiting_for_liquidity % _LOG_EVERY == 0:
+                    log.info("waiting_for_liquidity count=%d", self.waiting_for_liquidity)
+                continue
+            prepared = self._prepare(intent, strategy_id)
             if prepared is not None:
                 found.append(prepared)
         return found
@@ -608,6 +687,7 @@ def serve_live_paper(
     silence_s: float = 60.0,
     outage_s: float = 600.0,
     auth_fail_limit: int = 3,
+    liquidity_margin_bps: int = 0,
 ) -> int:
     """Run the paper desk on the live feed until stopped, or for one window.
 
@@ -646,6 +726,7 @@ def serve_live_paper(
             inbox=box.ticks,
             seed=seed,
             feed_gate=gate,
+            liquidity_margin_bps=liquidity_margin_bps,
         )
 
         async def _loop() -> None:
@@ -668,6 +749,7 @@ def serve_live_paper(
                     f" observations={len(root.prices)} price_dropped={root.prices.dropped}"
                     f" tick_dropped={session.dropped_ticks} inbox_dropped={box.dropped}"
                     f" signals_skipped={session.skipped_signals}"
+                    f" waiting_for_liquidity={session.waiting_for_liquidity}"
                     f"{gate.counters()}"
                 )
 

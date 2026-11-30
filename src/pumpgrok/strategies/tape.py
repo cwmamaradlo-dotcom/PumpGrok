@@ -27,10 +27,17 @@ class Tick:
     buyers: int = 0
     created_ts: float | None = None
     curve_progress: float = 0.0
+    # Curve SOL in lamports, the same reserve RISK compares to its floor.
+    # None means this tick does not carry a measurement.
+    sol_lamports: int | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.price_lamports, bool) or not isinstance(self.price_lamports, int):
             raise ValueError("price_lamports must be integer lamports")
+        if self.sol_lamports is not None and (
+            isinstance(self.sol_lamports, bool) or not isinstance(self.sol_lamports, int)
+        ):
+            raise ValueError("sol_lamports must be integer lamports")
         if not self.mint:
             raise ValueError("a Tick names a mint")
 

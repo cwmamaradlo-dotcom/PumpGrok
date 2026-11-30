@@ -310,6 +310,7 @@ def _run_live_paper(args: argparse.Namespace, settings: Settings) -> int:
             silence_s=settings.data.silence_s,
             outage_s=settings.data.outage_s,
             auth_fail_limit=settings.data.auth_fail_limit,
+            liquidity_margin_bps=settings.data.signal_liquidity_margin_bps,
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc

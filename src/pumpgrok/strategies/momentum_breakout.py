@@ -20,6 +20,7 @@ from pumpgrok.strategies.base import (
     code_digest,
     strategy_version_id,
 )
+from pumpgrok.strategies.liquidity import sol_meets_liquidity_floor
 from pumpgrok.strategies.tape import Tick
 
 __all__ = ["MomentumBreakoutStrategy"]
@@ -39,6 +40,7 @@ class MomentumBreakoutStrategy:
         self._threshold_bps = value
         self._lows: dict[str, int] = {}
         self._fired: set[str] = set()
+        self.waiting_for_liquidity = 0
 
     @property
     def id(self) -> str:
@@ -59,10 +61,10 @@ class MomentumBreakoutStrategy:
     def decide(self, context: StrategyContext) -> Intent | None:
         if isinstance(context, StrategyContext) and context.tape:
             last = context.tape[-1]
-            return self._maybe_fire(last)
+            return self._maybe_fire(last, context)
         return None
 
-    def _maybe_fire(self, tick: Tick) -> Intent | None:
+    def _maybe_fire(self, tick: Tick, context: StrategyContext) -> Intent | None:
         if tick.mint in self._fired:
             return None
         low = self._lows.get(tick.mint)
@@ -71,6 +73,10 @@ class MomentumBreakoutStrategy:
         move_bps = (tick.price_lamports - low) * 10_000 // low
         if move_bps < self._threshold_bps:
             return None
+        if not self._liquidity_ready(tick, context):
+            # Keep the low and the mint. A later tick can still signal.
+            self.waiting_for_liquidity += 1
+            return None
         self._fired.add(tick.mint)
         return Intent(
             strategy_id=self.id,
@@ -78,4 +84,23 @@ class MomentumBreakoutStrategy:
             mint=tick.mint,
             size_lamports=1_000_000,
             reason=f"breakout {move_bps}bps >= {self._threshold_bps}bps",
+        )
+
+    def _liquidity_ready(self, tick: Tick, context: StrategyContext) -> bool:
+        """True when this context does not carry a floor, or curve SOL meets it.
+
+        A missing floor is the tape harness, which has no curve reserves.
+        The live desk always sets the multiple from the risk budget.
+        """
+        multiple = context.liquidity_floor_multiple
+        if multiple is None:
+            return True
+        size = context.order_size_lamports
+        if size is None:
+            return False
+        return sol_meets_liquidity_floor(
+            getattr(tick, "sol_lamports", None),
+            multiple=multiple,
+            size_lamports=size,
+            margin_bps=context.liquidity_margin_bps,
         )
