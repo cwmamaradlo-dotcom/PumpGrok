@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -35,6 +36,8 @@ CONFIG_STREAM = "config"
 # The only data files a live dataset may hold. Any other *.jsonl is refused at seal time.
 _DATA_FILES = (EVENTS_NAME, GAPS_NAME, FEED_NAME)
 
+log = logging.getLogger(__name__)
+
 
 class DatasetConflict(PumpgrokError):
     """The dataset directory already holds entries, so no fresh dataset can start there."""
@@ -65,16 +68,43 @@ def _ensure_directory(path: Path) -> None:
         _sync_directory(path.parent)
 
 
-def _require_fresh_dataset(path: Path) -> None:
-    """Refuse any entry that is not one of the recorder's own data files, before the first write."""
+def _split_foreign(path: Path) -> tuple[list[str], list[str]]:
+    """Sidecars are kept. A foreign ``*.jsonl`` is a second dataset and is refused.
+
+    A box-store snapshot such as ``feed.jsonl.box-store-snap-...`` does not end
+    in ``.jsonl``. It is a sidecar: logged once, never deleted, and it does not
+    drop live frames.
+    """
+    sidecars: list[str] = []
+    conflicts: list[str] = []
+    for entry in path.iterdir():
+        name = entry.name
+        if name in _DATA_FILES or name == MANIFEST_NAME:
+            continue
+        if name.endswith(".jsonl"):
+            conflicts.append(name)
+        else:
+            sidecars.append(name)
+    return sorted(sidecars), sorted(conflicts)
+
+
+def _require_fresh_dataset(path: Path, noted: set[str]) -> None:
+    """Refuse a foreign jsonl before the first write. Sidecars are logged once."""
     if not path.exists():
         return
     if not path.is_dir():
         raise DatasetConflict("dataset path is not a directory", dataset=path.name)
-    entries = sorted(entry.name for entry in path.iterdir())
-    if any(name not in _DATA_FILES for name in entries):
+    sidecars, conflicts = _split_foreign(path)
+    if conflicts:
         raise DatasetConflict(
-            "dataset directory holds foreign entries", dataset=path.name, entries=entries
+            "dataset directory holds foreign entries", dataset=path.name, entries=conflicts
+        )
+    if sidecars and path.name not in noted:
+        noted.add(path.name)
+        log.warning(
+            "dataset %s ignoring sidecar files: %s",
+            path.name,
+            ", ".join(sidecars[:8]),
         )
 
 
@@ -112,8 +142,13 @@ def _digest_data_files(dataset_dir: Path) -> dict[str, str]:
 
 
 def _is_resumable(path: Path) -> bool:
-    """An unsealed recording: a directory holding only the recorder's own data files."""
-    return path.is_dir() and all(entry.name in _DATA_FILES for entry in path.iterdir())
+    """An unsealed recording. Sidecars do not block resume; a foreign jsonl does."""
+    if not path.is_dir():
+        return False
+    names = [entry.name for entry in path.iterdir()]
+    if any(name.endswith(".jsonl") and name not in _DATA_FILES for name in names):
+        return False
+    return any(name in _DATA_FILES for name in names)
 
 
 def _refuse_constant(name: str) -> None:
@@ -229,6 +264,7 @@ class LiveRecorder:
         self._failed = False
         self._sealed = False
         self._claimed = False
+        self._sidecar_noted: set[str] = set()
         self.recovered_tails: dict[str, int] = {}
         if _is_resumable(dataset_dir):
             self._resume()
@@ -326,7 +362,7 @@ class LiveRecorder:
         """Refuse a directory holding foreign entries before this recorder's first write."""
         if not self._claimed:
             # Refused before anything is written, so a conflicting directory stays untouched.
-            _require_fresh_dataset(self.dataset_dir)
+            _require_fresh_dataset(self.dataset_dir, self._sidecar_noted)
             self._claimed = True
 
     def _persist(self, name: str, data: bytes) -> None:

@@ -33,11 +33,14 @@ from pumpgrok.core.errors import OrderRejectedError
 from pumpgrok.core.ids import IdFactory
 from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.datafeed import transport as datafeed_transport
+from pumpgrok.datafeed.curve_read import FRESH_CURVE_S, RpcCurveReader, accept_fresh
 from pumpgrok.datafeed.events import CurveObservation
 from pumpgrok.datafeed.price import LivePriceSource
 from pumpgrok.datafeed.transport import FeedGate
+from pumpgrok.datafeed.watchset import MintHold
 from pumpgrok.events.models import Event
 from pumpgrok.execution.paper_adapter import PaperAdapter
+from pumpgrok.execution.paper_adapter.models import CurveSnapshot
 from pumpgrok.ledger.autonomy import read_autonomy
 from pumpgrok.ledger.paths import DESK_DATA_DIR, PAPER_LEDGER_PATH
 from pumpgrok.ledger.store import LedgerInconsistent, LedgerStore
@@ -50,6 +53,7 @@ from pumpgrok.strategies.base import Intent, StrategyContext
 from pumpgrok.strategies.liquidity import sol_meets_liquidity_floor
 from pumpgrok.strategies.tape import Tick
 from pumpgrok.supervisor.exit_rules import ExitRules
+from pumpgrok.supervisor.held_marks import HeldMarks
 from pumpgrok.supervisor.intent_router import IntentRouter
 from pumpgrok.supervisor.live_paper import LivePaperRoot, strategy_factory
 from pumpgrok.supervisor.recovery import RestoredState, recover
@@ -170,13 +174,36 @@ class TickInbox:
 
 
 class _LiveCurves:
-    """Exit-rule curve reads over the live price source. No graduation cache."""
+    """Exit-rule curve reads over the live price source. No graduation cache.
 
-    def __init__(self, prices: LivePriceSource) -> None:
+    A quiet mint ages out of ``prices.curve`` after the live window. The
+    fallback is a fresh curve-account read, accepted only inside that same
+    window. A stale fallback is not a price.
+    """
+
+    def __init__(
+        self,
+        prices: LivePriceSource,
+        *,
+        fallback: Any = None,
+        clock: Clock | None = None,
+        max_age_s: float = FRESH_CURVE_S,
+    ) -> None:
         self._prices = prices
+        self._fallback = fallback
+        self._clock = clock
+        self._max_age_s = max_age_s
 
     async def curve(self, mint: str) -> Any:
-        return await self._prices.curve(mint)
+        snapshot = await self._prices.curve(mint)
+        if snapshot is not None:
+            return snapshot
+        if self._fallback is None or self._clock is None:
+            return None
+        fresh = await self._fallback(mint)
+        if not isinstance(fresh, CurveSnapshot):
+            return None
+        return accept_fresh(fresh, now=self._clock.now(), max_age_s=self._max_age_s)
 
     def last_open_reserves(self, mint: str) -> tuple[int, int] | None:
         del mint
@@ -246,6 +273,7 @@ class PaperSession:
         seed: int = 0,
         feed_gate: FeedGate | None = None,
         liquidity_margin_bps: int = 0,
+        hold_mint: Any = None,
     ) -> None:
         self._store = store
         self._clock = clock
@@ -300,6 +328,19 @@ class PaperSession:
             if curves is not None
             else None
         )
+        if curves is not None and getattr(curves, "_fallback", None) is not None:
+            adapter._curve_fallback = curves._fallback
+        self._held = (
+            HeldMarks(
+                adapter=adapter,
+                curves=curves,
+                store=store,
+                clock=clock,
+                hold_mint=hold_mint,
+            )
+            if curves is not None
+            else None
+        )
         risk.attach_flatten_hook(
             flatten_hook_for(store, adapter.inflight_barrier, adapter.close_position)
         )
@@ -342,8 +383,17 @@ class PaperSession:
         """Queue one market tick for the next sniper cycle."""
         self._inbox.append(tick)
 
+    @property
+    def price_state(self) -> dict[str, str]:
+        """``priced`` or ``blind`` for each open mint this session has refreshed."""
+        if self._held is None:
+            return {}
+        return dict(self._held.state)
+
     async def tick(self) -> dict[str, str]:
         """One supervisor tick. Due seats run in roster order."""
+        if self._held is not None:
+            await self._held.refresh()
         return await self._supervisor.tick_once(heartbeats=False)
 
     def _sync_autonomy(self) -> str:
@@ -701,6 +751,7 @@ def serve_live_paper(
     used_clock = clock if clock is not None else WallClock()
     box = TickInbox()
     gate = FeedGate()
+    hold = MintHold()
     exit_settings = exits if exits is not None else ExitsSettings()
     root_dir = data_dir if data_dir is not None else PAPER_LEDGER_PATH.parent
     latch_dir = killswitch_dir if killswitch_dir is not None else DESK_DATA_DIR
@@ -718,7 +769,11 @@ def serve_live_paper(
             clock=used_clock,
             adapter=root.adapter,
             risk=root.risk,
-            curves=_LiveCurves(root.prices),
+            curves=_LiveCurves(
+                root.prices,
+                fallback=RpcCurveReader(root.boundary, used_clock),
+                clock=used_clock,
+            ),
             budget=budget,
             exits=exit_settings,
             strategy_ids=strategy_ids,
@@ -727,6 +782,7 @@ def serve_live_paper(
             seed=seed,
             feed_gate=gate,
             liquidity_margin_bps=liquidity_margin_bps,
+            hold_mint=hold,
         )
 
         async def _loop() -> None:
@@ -792,6 +848,7 @@ def serve_live_paper(
         outage_s=outage_s,
         auth_fail_limit=auth_fail_limit,
         feed_gate=gate,
+        hold_mint=hold,
         max_observations=(
             max_observations if max_observations is not None else feed_loop._MAX_OBSERVATIONS
         ),

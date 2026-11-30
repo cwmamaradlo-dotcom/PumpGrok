@@ -94,3 +94,22 @@ class WatchSet:
         """Stop watching a mint, held or candidate. Frees its slot."""
         self._held.pop(mint, None)
         self._candidates.pop(mint, None)
+
+
+class MintHold:
+    """Pins open-position mints on the feed watch set once that set exists.
+
+    The session calls this before the feed loop has built the set, and again
+    on later ticks. ``bind`` attaches the set. A pin keeps the mint's trades
+    in the logs feed after the candidate cap would have dropped it.
+    """
+
+    def __init__(self) -> None:
+        self._watch: WatchSet | None = None
+
+    def bind(self, watch: WatchSet) -> None:
+        self._watch = watch
+
+    def __call__(self, mint: str) -> None:
+        if self._watch is not None:
+            self._watch.pin(mint)

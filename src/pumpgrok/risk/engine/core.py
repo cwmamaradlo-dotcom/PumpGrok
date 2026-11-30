@@ -106,6 +106,7 @@ class RiskEngine(_EngineSteps):
         self._slice_config = slice_config
         self._feed_health = feed_health
         self._decisions: dict[str, RiskDecision] = {}
+        self._refusal_detail = ""
         # Breaker name -> order_hash of the order holding its admitted probe.
         self._probe_owners: dict[str, str] = {}
 
@@ -496,6 +497,7 @@ class RiskEngine(_EngineSteps):
             confirm_holding(ctx)
             claim_probe(self._breakers, self._probe_owners, ctx, order_hash, probes)
         except _Fail as fail:
+            self._refusal_detail = fail.detail
             return self._reject(order_hash, ctx, fail.reason)
         return self._accept(order_hash, ctx)
 

@@ -284,8 +284,7 @@ class _MarksMixin:
             return CurveProvenance.LIVE_RPC
         return CurveProvenance.UNKNOWN
 
-    @staticmethod
-    def _admitted_curve(mint: str, curve: CurveSnapshot, provenance: CurveProvenance) -> bool:
+    def _admitted_curve(self, mint: str, curve: CurveSnapshot, provenance: CurveProvenance) -> bool:
         return (
             curve.mint == mint
             and curve.source in {"fixture", "rpc"}
@@ -295,6 +294,31 @@ class _MarksMixin:
             and curve_layout.rpc_curve_price_allowed(
                 curve_source=curve.source, provenance=provenance
             )
+        )
+
+    def _markable(self, read_from: object, mint: str, curve: CurveSnapshot) -> bool:
+        return self._admitted_curve(
+            mint, curve, self._provenance(read_from, curve)
+        ) or self._trusted_live_mark(read_from, mint, curve)
+
+    def _trusted_live_mark(self, read_from: object, mint: str, curve: CurveSnapshot) -> bool:
+        """A paper mark from the bound live source. A caller-supplied snapshot is not one.
+
+        ``LAYOUT_STATUS`` stays untouched. Replay rows and any other price
+        source still fail closed. A completed curve is not a mark.
+        """
+        from pumpgrok.datafeed.price import LivePriceSource  # noqa: PLC0415
+
+        if type(read_from) is not LivePriceSource or self._source != "paper":
+            return False
+        if curve.complete or curve.mint != mint:
+            return False
+        price = curve_layout.snapshot_spot(curve.s_lamports, curve.t_units)
+        return curve_layout.paper_pending_layout_allowed(
+            curve_source=curve.source,
+            provenance=CurveProvenance.LIVE_RPC,
+            ledger_source="paper",
+            price=price,
         )
 
     def _open_deposits(self) -> dict[str, int]:
@@ -343,9 +367,7 @@ class _MarksMixin:
                 # abort the whole mark batch (EX-20).
                 values[mint] = position_value_lamports(pos)
                 continue
-            if curve is None or not self._admitted_curve(
-                mint, curve, self._provenance(read_from, curve)
-            ):
+            if curve is None or not self._markable(read_from, mint, curve):
                 values[mint] = position_value_lamports(pos)
                 continue
             if not self._admitted_timestamp(mint, pos, curve, now):

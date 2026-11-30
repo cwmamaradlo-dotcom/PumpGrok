@@ -33,7 +33,7 @@ from pumpgrok.datafeed.portal import PortalFeed
 from pumpgrok.datafeed.readonly import ReadOnlyBoundary, ReadTransport
 from pumpgrok.datafeed.resync import RollingWindowLimiter
 from pumpgrok.datafeed.transport import Arrival, FeedHalted, RecordingJsonRpc, read_arrivals
-from pumpgrok.datafeed.watchset import WatchSet
+from pumpgrok.datafeed.watchset import MintHold, WatchSet
 from pumpgrok.events.models import Event
 from pumpgrok.events.sources import SourceSupervisor
 from pumpgrok.replay.clock import Clock, format_ts_utc
@@ -687,6 +687,7 @@ async def _serve(
     outage_s: float = 600.0,
     auth_fail_limit: int = 3,
     feed_gate: Any | None = None,
+    hold_mint: MintHold | None = None,
 ) -> int:
     """Serve the live-data paper desk: subscribe on the sockets, then pump them.
 
@@ -742,6 +743,8 @@ async def _serve(
     try:
         pinned = PinnedClock(clock)
         watch = WatchSet(max_watched_mints=WATCH_CAPACITY)
+        if hold_mint is not None:
+            hold_mint.bind(watch)
         mintbook = MintBook(watch=watch)
         limiter = RollingWindowLimiter(pinned, limit=_RATE_LIMIT, window_s=_RATE_WINDOW_S)
         portal_frames, logs_frames = _PushFrames(), _PushFrames()
@@ -831,6 +834,7 @@ def serve_once(
     outage_s: float = 600.0,
     auth_fail_limit: int = 3,
     feed_gate: Any | None = None,
+    hold_mint: MintHold | None = None,
 ) -> int:
     """Build the live-data paper root, subscribe on the sockets and pump live frames.
 
@@ -862,5 +866,6 @@ def serve_once(
             outage_s=outage_s,
             auth_fail_limit=auth_fail_limit,
             feed_gate=feed_gate,
+            hold_mint=hold_mint,
         )
     )
