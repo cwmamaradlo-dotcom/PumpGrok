@@ -121,6 +121,22 @@ async def test_gap_holds_position(tmp_path: Path) -> None:
     health.close()
 
 
+async def test_many_fresh_mints_drop_the_oldest_and_keep_running(tmp_path: Path) -> None:
+    """A launch burst must not raise. The book stays at the cap; the newest mints remain."""
+    _, health, src = _source(tmp_path)
+    try:
+        for index in range(20):
+            src.observe(_observation(mint=f"m{index}"))
+        assert len(src) == 4
+        assert src.dropped == 16
+        assert await src.curve("m0") is None
+        newest = await src.curve("m19")
+        assert newest is not None
+        assert newest.s_lamports == 42_000_000_000
+    finally:
+        health.close()
+
+
 async def test_timeout_yields_none(tmp_path: Path) -> None:
     clock, health, src = _source(tmp_path, max_age_s=120.0)
     src.observe(_observation())

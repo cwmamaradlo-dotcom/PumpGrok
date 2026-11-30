@@ -18,6 +18,7 @@ adapter.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -36,7 +37,7 @@ from pumpgrok.events.models import Event
 from pumpgrok.execution.paper_adapter import PaperAdapter
 from pumpgrok.ledger.autonomy import read_autonomy
 from pumpgrok.ledger.paths import DESK_DATA_DIR, PAPER_LEDGER_PATH
-from pumpgrok.ledger.store import LedgerStore
+from pumpgrok.ledger.store import LedgerInconsistent, LedgerStore
 from pumpgrok.replay.clock import Clock, WallClock, format_ts_utc, parse_ts_utc
 from pumpgrok.replay.rng import make_rng
 from pumpgrok.risk.engine import RiskEngine
@@ -64,6 +65,9 @@ _SLIPPAGE_BPS = 100
 _TRADE_CADENCE_S = 20.0
 _PRICE_SCALE = 1_000_000
 _MAX_RESERVE = 10**24
+# Strategy ticks waiting for the next sniper cycle. Newest wins; the book stays bounded.
+_TICK_INBOX_CAP = 1024
+_PROGRESS_EVERY = 30
 # Inside the declared bounds. The operator's active param set overrides it.
 _DEFAULT_PARAMS: dict[str, dict[str, Any]] = {"momentum_breakout": {"breakout_bps": 500}}
 
@@ -113,6 +117,40 @@ class _LiveCurves:
     def last_open_reserves(self, mint: str) -> tuple[int, int] | None:
         del mint
         return None
+
+
+async def run_guarded_ticks(
+    tick: Callable[[], Awaitable[object]],
+    sleep: Callable[[float], Awaitable[None]],
+    *,
+    once: bool,
+    max_ticks: int | None = None,
+    status: Callable[[], str] | None = None,
+) -> int:
+    """Run paper ticks. Returns 0, or 1 when the ledger is inconsistent.
+
+    A tick that raises is logged and the desk continues. ``CancelledError``
+    propagates. A corrupt ledger stops the loop, fail closed. Risk refusals
+    stay inside the seat and are not swallowed here.
+    """
+    done = 0
+    while True:
+        try:
+            await tick()
+        except asyncio.CancelledError:
+            raise
+        except LedgerInconsistent:
+            log.error("live paper halted: ledger inconsistent")
+            return 1
+        except Exception as exc:
+            log.warning("live paper tick failed (%s); desk continues", type(exc).__name__)
+        done += 1
+        if done % _PROGRESS_EVERY == 0:
+            extra = status() if status is not None else ""
+            log.info("live paper running ticks=%d%s", done, extra)
+        if once or (max_ticks is not None and done >= max_ticks):
+            return 0
+        await sleep(TICK_S)
 
 
 class PaperSession:
@@ -356,6 +394,7 @@ def serve_live_paper(
     params: dict[str, dict[str, Any]] | None = None,
     session_factory: Callable[[str], Any] | None = None,
     pump_window_s: float | None = None,
+    max_observations: int | None = None,
 ) -> int:
     """Run the paper desk on the live feed until stopped, or for one window.
 
@@ -374,8 +413,11 @@ def serve_live_paper(
 
     async def _handler(event: Event) -> None:
         tick = tick_from_event(event)
-        if tick is not None:
-            inbox.append(tick)
+        if tick is None:
+            return
+        if len(inbox) >= _TICK_INBOX_CAP:
+            inbox.popleft()
+        inbox.append(tick)
 
     def _companion(root: LivePaperRoot) -> Any:
         session = PaperSession(
@@ -406,12 +448,17 @@ def serve_live_paper(
                     host,
                     port,
                 )
+
+            def _status() -> str:
+                return f" observations={len(root.prices)} dropped={root.prices.dropped}"
+
             try:
-                while True:
-                    await session.tick()
-                    await used_clock.sleep(TICK_S)
-                    if once:
-                        return
+                await run_guarded_ticks(
+                    session.tick,
+                    used_clock.sleep,
+                    once=once,
+                    status=_status,
+                )
             finally:
                 if server is not None:
                     await server.stop()
@@ -440,6 +487,9 @@ def serve_live_paper(
         event_handler=_handler,
         killswitch_dir=latch_dir,
         companion=_companion,
+        max_observations=(
+            max_observations if max_observations is not None else feed_loop._MAX_OBSERVATIONS
+        ),
     )
 
 

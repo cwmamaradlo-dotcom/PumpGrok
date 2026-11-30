@@ -48,7 +48,7 @@ PINNED_SECTION_DIGESTS: dict[str, str] = {
     "live": "19ad25745a13cf4419eb9ece2cbcbaf8b6f0e64023f9ce3f8962b73f7d92f8a3",
     "platform": "ffec8c9d9df99d776e4188e75abbae89acd4fe967e45e5a7d4b7b3fc6213cc22",
     "wallet": "a3f771e706717d5b4865571cee9eee8478711d68d76ad3f3a2a659325fe8536b",
-    "data": "cea8148bc8779c7347e700c0beca94434562c9811ce3b2521279f98d68e9e44f",
+    "data": "d7e8efe532e3e8a2a345f29eeaca32eaa61ff91955b228e6759c04acad98f1c8",
     "rpc": "d0e8d2cd69a3d9c5bbcd3de13cd295599d2cc4311f01f0e9248133812c21d29d",
     "grok": "2e4c9dc6ad91eb80b07531dd3ad66ca5386430bc3c56ee3cba0407903747b00b",
     "jupiter": "e31754b27eae6e4697ea81a6dc9cf0f9570cd034b5c52c78b7a8eaaf675a043b",

@@ -17,7 +17,9 @@ Finish onboarding first (`pumpgrok onboarding list`). The desk reads the
 human autonomy level from the ledger (`manual-ticket` or
 `autonomous-paper`), the daily-loss halt, the kill switch and the risk
 limits. The RPC key stays in `PUMPGROK_RPC__API_KEY` and is sent as an
-`x-api-key` header. Endpoint URLs stay keyless.
+`x-api-key` header. Endpoint URLs stay keyless. The live curve book
+holds `PUMPGROK_DATA__OBSERVATION_CAP` mints (default 256). A full book
+drops the oldest mint and keeps running. Logs are line-buffered.
 
 ```bash
 uv run pumpgrok run --mode paper --live-paper

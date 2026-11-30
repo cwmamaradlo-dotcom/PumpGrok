@@ -42,9 +42,10 @@ class LivePriceSource:
         self._health = health
         self._max_age_s = max_age_s
         self._max_observations = max_observations
-        self._observations: dict[str, tuple[float, CurveObservation, int]] = {}
+        self._observations: OrderedDict[str, tuple[float, CurveObservation, int]] = OrderedDict()
         self._observer: Callable[[CurveSnapshot], None] | None = None
         self.observer_failures = 0
+        self.dropped = 0
         self._ticks: dict[str, CurveTick] = {}
         self._gaps: set[str] = set()
         self._last_seen: dict[str, float] = {}
@@ -55,11 +56,16 @@ class LivePriceSource:
             raise TypeError("observer must be callable or None")
         self._observer = observer
 
+    def __len__(self) -> int:
+        return len(self._observations)
+
     def observe(self, observation: CurveObservation) -> None:
-        """Store a validated live frame; fail explicitly if fresh-mint capacity is full.
+        """Store a validated live frame. A full book drops the oldest mint.
 
         Only frames carrying the live label are stored. Fixture or unknown labels never
-        occupy live state, so they cannot be priced later under any label.
+        occupy live state, so they cannot be priced later under any label. Capacity
+        never raises: stale rows go first, then the least recently updated mint, and
+        ``dropped`` counts each eviction. The book stays at ``max_observations``.
         """
         stamp = observation.validate()
         if observation.source != LIVE_SOURCE:
@@ -73,18 +79,32 @@ class LivePriceSource:
             return
         generation = self._health.connection_generation
         previous = self._observations.get(observation.mint)
-        if previous is None and len(self._observations) >= self._max_observations:
-            expired = [
-                mint
-                for mint, (old_stamp, _, old_generation) in self._observations.items()
-                if old_generation != generation or now - old_stamp > self._max_age_s
-            ]
-            for mint in expired:
-                del self._observations[mint]
-            if len(self._observations) >= self._max_observations:
-                raise OverflowError("live observation capacity exhausted")
+        if previous is None:
+            self._expire(now, generation)
+            self._make_room()
         if previous is None or previous[2] != generation or stamp >= previous[0]:
             self._observations[observation.mint] = (stamp, observation, generation)
+            self._observations.move_to_end(observation.mint)
+
+    def _expire(self, now: float, generation: int) -> None:
+        stale = [
+            mint
+            for mint, (old_stamp, _, old_generation) in self._observations.items()
+            if old_generation != generation or now - old_stamp > self._max_age_s
+        ]
+        for mint in stale:
+            del self._observations[mint]
+
+    def _make_room(self) -> None:
+        while len(self._observations) >= self._max_observations:
+            self._observations.popitem(last=False)
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % 64 == 0:
+                log.warning(
+                    "live observation cap %d full; dropped %d oldest",
+                    self._max_observations,
+                    self.dropped,
+                )
 
     def on_tick(self, tick: CurveTick) -> None:
         self._ticks[tick.mint] = tick
