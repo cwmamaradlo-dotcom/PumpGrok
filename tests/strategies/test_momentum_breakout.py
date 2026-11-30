@@ -6,7 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.strategies.allocation import Allocation
+from pumpgrok.strategies.base import StrategyContext
+from pumpgrok.strategies.liquidity import signal_floor_lamports
 from pumpgrok.strategies.momentum_breakout import MomentumBreakoutStrategy
 from pumpgrok.strategies.runtime import StrategyRuntime
 from pumpgrok.strategies.tape import Tape, Tick, load_tape
@@ -65,6 +68,46 @@ def test_look_ahead_canary() -> None:
     assert _run(prefix) == []
     intents = _run(full)
     assert len(intents) == 1  # only the spike tick fires
+
+
+def test_risk_liquidity_floor_value_is_unchanged() -> None:
+    assert RiskBudget().liquidity_floor_multiple == 10
+    steps = (
+        Path(__file__).resolve().parents[2] / "src" / "pumpgrok" / "risk" / "engine" / "steps.py"
+    )
+    assert "floor = int(self._budget.liquidity_floor_multiple) * ctx.final_size" in steps.read_text(
+        encoding="utf-8"
+    )
+
+
+def test_breakout_below_the_risk_floor_does_not_signal() -> None:
+    multiple = int(RiskBudget().liquidity_floor_multiple)
+    size = 10_000_000
+    floor = signal_floor_lamports(multiple, size)
+    strategy = MomentumBreakoutStrategy({"breakout_bps": 500})
+    low = Tick(ts=1.0, mint="M", price_lamports=1_000_000, sol_lamports=floor - 1)
+    high = Tick(ts=2.0, mint="M", price_lamports=1_600_000, sol_lamports=floor - 1)
+    strategy.on_tick(low)
+    strategy.on_tick(high)
+    context = StrategyContext(
+        tape=(low, high),
+        liquidity_floor_multiple=multiple,
+        order_size_lamports=size,
+    )
+    assert strategy.decide(context) is None
+    assert strategy.waiting_for_liquidity == 1
+    assert "M" not in strategy._fired
+    ready = Tick(ts=3.0, mint="M", price_lamports=1_600_000, sol_lamports=floor)
+    strategy.on_tick(ready)
+    intent = strategy.decide(
+        StrategyContext(
+            tape=(low, high, ready),
+            liquidity_floor_multiple=multiple,
+            order_size_lamports=size,
+        )
+    )
+    assert intent is not None
+    assert intent.mint == "M"
 
 
 def test_params_validated_against_bounds() -> None:

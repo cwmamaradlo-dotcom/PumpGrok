@@ -101,6 +101,9 @@ class DataSettings(BaseModel):
     outage_s: float = Field(default=600.0, gt=0, le=86400)
     # Consecutive 401/403 handshakes before the desk halts. Other errors reconnect.
     auth_fail_limit: int = Field(default=3, ge=1, le=20)
+    # Extra basis points above RISK's liquidity floor before a strategy may signal.
+    # Zero matches the floor. RISK still checks every order on its own.
+    signal_liquidity_margin_bps: int = Field(default=0, ge=0, le=10_000)
 
     @field_validator("rest_url")
     @classmethod
