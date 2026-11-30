@@ -64,6 +64,19 @@ class ReadTransport(Protocol):
     async def send(self, url: str, frame: dict[str, object]) -> object: ...
 
 
+def _transport_failure(exc: BaseException) -> str:
+    """A redacted transport failure. Only the feed error's own safe text is kept.
+
+    ``FeedTransportError`` messages name a status and never a URL or a key.
+    Any other exception contributes its type only, so a URL in the message
+    cannot reach the log.
+    """
+    if type(exc).__name__ == "FeedTransportError":
+        detail = str(exc).replace("\n", " ").strip()[:160]
+        return f"read-only transport failed: {detail}"
+    return f"read-only transport failed ({type(exc).__name__})"
+
+
 class ReadOnlyBoundary:
     """Allow only the feed's named read methods before invoking an injected transport."""
 
@@ -77,8 +90,8 @@ class ReadOnlyBoundary:
         _validate_endpoint(self.endpoint)
         try:
             return await self.transport.send(self.endpoint, frame)
-        except Exception:
-            raise RuntimeError("read-only transport failed") from None
+        except Exception as exc:
+            raise RuntimeError(_transport_failure(exc)) from None
 
     async def rpc(self, method: str, params: list[object]) -> object:
         if method not in _RPC_METHODS:
