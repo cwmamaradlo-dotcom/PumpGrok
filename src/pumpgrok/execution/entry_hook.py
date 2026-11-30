@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, Protocol
 
 from pumpgrok.datafeed.graduation import entry_refused
 from pumpgrok.risk.entry_checks import EntryChecks, MintFacts
-from pumpgrok.tools.onchain.curve_layout import CurveProvenance, rpc_curve_price_allowed
+from pumpgrok.tools.onchain.curve_layout import (
+    CurveProvenance,
+    buy_curve_refusal,
+    rpc_curve_price_allowed,
+)
 
 if TYPE_CHECKING:
     from pumpgrok.execution.paper_adapter.models import CurveSnapshot
@@ -106,7 +110,7 @@ class BoundEntryPolicy:
     verified replay. A policy built without the token admits nothing.
     """
 
-    __slots__ = ("_bound", "_provenance", "_supported")
+    __slots__ = ("_bound", "_paper_pending", "_provenance", "_supported")
 
     def __init__(
         self,
@@ -114,6 +118,7 @@ class BoundEntryPolicy:
         *,
         supported: tuple[type, ...],
         replay: VerifiedReplay | None = None,
+        paper_pending: bool = False,
     ) -> None:
         if not supported:
             raise ValueError("entry policy needs at least one supported source class")
@@ -129,6 +134,7 @@ class BoundEntryPolicy:
             if not isinstance(replay, VerifiedReplay) or replay.curves is not source:
                 raise ValueError("entry policy replay token does not bind this source")
             self._provenance = CurveProvenance.VERIFIED_REPLAY
+        self._paper_pending = paper_pending
         self._bound = source
 
     @property
@@ -149,9 +155,25 @@ class BoundEntryPolicy:
         return None
 
     def check_snapshot(self, snapshot: CurveSnapshot) -> str | None:
-        if not rpc_curve_price_allowed(curve_source=snapshot.source, provenance=self._provenance):
+        """Refuse a buy snapshot the verified-replay gate and the paper allowance both reject.
+
+        ``paper_pending`` is set only by the paper live-source composition. It
+        never marks the layout VERIFIED and never admits a replay or live-mode row.
+        """
+        provenance = self._provenance
+        if snapshot.source == "rpc" and self._paper_pending:
+            provenance = CurveProvenance.LIVE_RPC
+        if not self._paper_pending:
+            if rpc_curve_price_allowed(curve_source=snapshot.source, provenance=provenance):
+                return None
             return f"curve layout {snapshot.source} reads are ASSUMED"
-        return None
+        return buy_curve_refusal(
+            curve_source=snapshot.source,
+            provenance=provenance,
+            ledger_source="paper",
+            s_lamports=snapshot.s_lamports,
+            t_units=snapshot.t_units,
+        )
 
 
 def bound_replay_source(policy: EntryPolicy | None) -> object | None:

@@ -306,6 +306,7 @@ def _run_live_paper(args: argparse.Namespace, settings: Settings) -> int:
             portal_ws_url=settings.data.ws_url,
             host=settings.health.host,
             port=port,
+            max_observations=settings.data.observation_cap,
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc

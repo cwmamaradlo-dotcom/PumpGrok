@@ -18,7 +18,7 @@ from pumpgrok.risk.killswitch import killswitch_file
 
 _TS = "2026-01-01T00:00:00Z"
 _WALLET = "So11111111111111111111111111111111111111112"
-_EXIT_NUMBERS = (1, 2, 5, 6, 8)
+_EXIT_NUMBERS = (1, 2, 5, 6, 8, 10)
 
 
 def _gate(
@@ -28,7 +28,9 @@ def _gate(
     ledger: LedgerStore | None = None,
     registry: Any | None = None,
 ) -> LiveGate:
-    env = {"PUMPGROK_LIVE_ENABLE": "1"} if environ is None else dict(environ)
+    env = {"PUMPGROK_LIVE_ENABLE": "1", "PUMPGROK_OD04_PROBE_REVIEW": "approved"}
+    if environ is not None:
+        env.update(environ)
     return LiveGate(
         mode="live",
         environ=env,
@@ -90,6 +92,7 @@ def test_exit_row_set_is_exactly_rows_1_2_5_6_8() -> None:
         "wallet_allowlist",
         "notional_cap",
         "adapter_registered",
+        "od04_probe_review",
     )
     assert [PRECONDITION_IDS.index(row_id) + 1 for row_id in EXIT_ROW_IDS] == list(_EXIT_NUMBERS)
 
@@ -162,11 +165,21 @@ def test_no_arm_record_exit_passes_entry_refused(tmp_path: Path) -> None:
     assert "confirmation_record" in gate.check_entry(now="2026-01-01")
 
 
+def test_pending_od04_refuses_live_exit_and_entry(tmp_path: Path) -> None:
+    """A paper fill cannot stand in for the human OD-04 review."""
+    gate = _gate(tmp_path, environ={"PUMPGROK_OD04_PROBE_REVIEW": "pending"})
+    assert "od04_probe_review" in gate.check_exit(now="2026-01-01")
+    assert "od04_probe_review" in gate.check_entry(now="2026-01-01")
+    row = {item.id: item for item in gate.evaluate(now="2026-01-01")}["od04_probe_review"]
+    assert row.met is False
+    assert "not approved" in row.reason
+
+
 def test_entry_still_needs_every_row(tmp_path: Path) -> None:
     """check_entry is the old check(): all nine rows, unchanged refusal lines."""
     gate = _gate(tmp_path)
     assert gate.check(now="2026-01-01") == gate.check_entry(now="2026-01-01")
-    assert len(gate.evaluate(now="2026-01-01")) == 9
+    assert len(gate.evaluate(now="2026-01-01")) == len(PRECONDITION_IDS)
 
 
 def test_non_exact_registry_refuses_exits(tmp_path: Path) -> None:

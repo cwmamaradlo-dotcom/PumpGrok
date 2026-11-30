@@ -105,7 +105,7 @@ def test_live_run_exits_3_with_nine_ordered_lines(tmp_path: Path, monkeypatch, c
     unmet_rows = [line for line in err.splitlines() if line.startswith("  [ ] ")]
     assert int(header.group(1)) == len(unmet_rows)
     marked = [line for line in err.splitlines() if line.startswith("  [")]
-    assert len(marked) == 9
+    assert len(marked) == len(PRECONDITION_IDS)
     ids = []
     for line in marked:
         parts = line.split()

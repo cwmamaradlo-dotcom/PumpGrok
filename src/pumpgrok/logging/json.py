@@ -131,6 +131,14 @@ def setup_logging(
         handler.setFormatter(RedactingTextFormatter(TEXT_FORMAT, datefmt="%H:%M:%S"))
     else:
         handler.setFormatter(JsonFormatter(mode=mode, profile=profile))
+    for stdio in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stdio, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(line_buffering=True)
+        except (OSError, ValueError):
+            continue
     root = logging.getLogger()
     for previous in [h for h in root.handlers if getattr(h, HANDLER_MARK, False)]:
         root.removeHandler(previous)

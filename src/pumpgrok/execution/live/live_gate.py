@@ -20,6 +20,9 @@ through the closed live registry and holds only when it names exactly
 ``signer``.
 Preconditions 3 and 4 are computed on ledger events with source=paper only;
 any source=replay row refuses the metrics (F-B1, R21).
+Precondition ``od04_probe_review`` is live-only: it is met only when a human
+set ``PUMPGROK_OD04_PROBE_REVIEW=approved``. A paper fill, including one
+stamped ``layout_status=decoded_pending_review``, never satisfies it.
 """
 
 from __future__ import annotations
@@ -46,6 +49,11 @@ from pumpgrok.ledger.stop_state import STOP_ROW_TYPES, no_active_stop
 #: all the row reports the stop_state reader's no-store reason instead.
 STOP_UNREADABLE = "halt, kill switch and breaker state are not readable in this release"
 
+#: Human OD-04 probe review. Paper fills never set this. Only the exact value
+#: ``approved`` (placed in the environment by a person) meets the live row.
+OD04_ENV = "PUMPGROK_OD04_PROBE_REVIEW"
+OD04_APPROVED = "approved"
+
 MIN_PAPER_DAYS = 14
 MIN_CLOSED_TRADES = 50
 MIN_PROFIT_FACTOR = 1.2
@@ -61,6 +69,7 @@ PRECONDITION_IDS: tuple[str, ...] = (
     "confirmation_record",
     "adapter_registered",
     "no_active_stop",
+    "od04_probe_review",
 )
 
 #: Rows an exit sell checks (RSK-09 exit carve-out, criterion 7). Exits skip
@@ -73,6 +82,7 @@ EXIT_ROW_IDS: tuple[str, ...] = (
     "wallet_allowlist",
     "notional_cap",
     "adapter_registered",
+    "od04_probe_review",
 )
 
 
@@ -145,6 +155,7 @@ class LiveGate:
             self._confirmation_row(confirmation, now=now),
             self._adapter_row(),
             self._stop_row(),
+            _od04_row(self._environ),
         )
         return tuple(
             Precondition(number=index, id=name, met=met, reason=reason)
@@ -520,6 +531,17 @@ def _fold_perf_row(
         equity = int(payload.get("equity_lamports", equity))
         return (closed, gains, losses, max(peak, equity), equity)
     return (closed, gains, losses, peak, equity)
+
+
+def _od04_row(environ: Mapping[str, str]) -> tuple[bool, str]:
+    """Live-side OD-04 review. Paper layout allowance does not satisfy this row."""
+    raw = environ.get(OD04_ENV, "")
+    if isinstance(raw, str) and raw.strip() == OD04_APPROVED:
+        return (True, "PUMPGROK_OD04_PROBE_REVIEW=approved by a human")
+    return (
+        False,
+        "PUMPGROK_OD04_PROBE_REVIEW is not approved; OD-04 probe review is pending",
+    )
 
 
 def refusal_lines(preconditions: Sequence[Precondition]) -> list[str]:

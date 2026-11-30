@@ -204,6 +204,87 @@ def rpc_curve_price_allowed(*, curve_source: str, provenance: CurveProvenance) -
 
     Every provenance other than ``VERIFIED_REPLAY`` is refused, including a
     non-replay snapshot whose source label reads ``fixture``. ``LAYOUT_STATUS``
-    does not widen admission: no live RPC provenance is admitted yet.
+    does not widen admission: no live RPC provenance is admitted here, and this
+    function never writes ``VERIFIED``. Paper buys on a decoded live curve use
+    :func:`paper_pending_layout_allowed` instead.
     """
     return provenance is CurveProvenance.VERIFIED_REPLAY and curve_source == VERIFIED_REPLAY_SOURCE
+
+
+#: Stamp on a paper fill priced from a decoded live curve that is not VERIFIED.
+PAPER_PENDING_LAYOUT: Final[str] = "decoded_pending_review"
+
+
+def snapshot_spot(s_lamports: object, t_units: object) -> Decimal | None:
+    """Lamports per token unit, or None when the reserves are not a usable price.
+
+    Zero, negative, non-integer and non-finite values are refused. This does
+    not read or write :data:`LAYOUT_STATUS`.
+    """
+    if type(s_lamports) is not int or type(t_units) is not int:
+        return None
+    if s_lamports <= 0 or t_units <= 0:
+        return None
+    price = Decimal(s_lamports) / Decimal(t_units)
+    if not price.is_finite() or price <= 0:
+        return None
+    return price
+
+
+def paper_pending_layout_allowed(
+    *,
+    curve_source: str,
+    provenance: CurveProvenance,
+    ledger_source: str,
+    price: Decimal | None,
+) -> bool:
+    """Paper-only admission of a decoded live curve that is not marked VERIFIED.
+
+    True only for ``ledger_source="paper"``, an ``rpc`` curve, live-RPC
+    provenance, and a positive finite price. Replay rows, live-mode rows, and
+    a missing or nonsense price are refused. ``LAYOUT_STATUS`` is not read
+    and is never set to ``VERIFIED``.
+    """
+    if ledger_source != "paper":
+        return False
+    if provenance is not CurveProvenance.LIVE_RPC or curve_source != "rpc":
+        return False
+    return isinstance(price, Decimal) and price.is_finite() and price > 0
+
+
+def buy_curve_refusal(
+    *,
+    curve_source: str,
+    provenance: CurveProvenance,
+    ledger_source: str,
+    s_lamports: object,
+    t_units: object,
+) -> str | None:
+    """None when this buy may use the curve. Otherwise the refusal reason.
+
+    Verified replay is unchanged. A paper buy may use a decoded live RPC
+    curve under :func:`paper_pending_layout_allowed`. A paper RPC curve whose
+    price is missing or not a positive finite number is refused with that
+    reason. Nothing here writes :data:`LAYOUT_STATUS`.
+    """
+    if rpc_curve_price_allowed(curve_source=curve_source, provenance=provenance):
+        return None
+    price = snapshot_spot(s_lamports, t_units)
+    if paper_pending_layout_allowed(
+        curve_source=curve_source,
+        provenance=provenance,
+        ledger_source=ledger_source,
+        price=price,
+    ):
+        return None
+    if ledger_source == "paper" and curve_source == "rpc":
+        return "decoded price is missing or not a positive finite number"
+    return f"curve layout {curve_source} reads are ASSUMED"
+
+
+def stamp_pending_layout(
+    payload: dict[str, object], *, ledger_source: str, curve_source: str
+) -> None:
+    """Record the paper-only allowance on a fill payload. Replay rows are unchanged."""
+    if ledger_source == "paper" and curve_source == "rpc":
+        payload["layout_status"] = PAPER_PENDING_LAYOUT

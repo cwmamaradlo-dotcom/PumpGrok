@@ -11,6 +11,7 @@ at that same ts.
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 import tempfile
 from collections import deque
@@ -45,13 +46,18 @@ from pumpgrok.replay.rng import make_rng
 from pumpgrok.risk.limits import EngineLimits
 from pumpgrok.supervisor.live_paper import build_live_paper_root
 
+log = logging.getLogger(__name__)
+
 # The WatchSet capacity a recording admits with. One config frame persists it.
 WATCH_CAPACITY = 64
 _POLL_S = 0.05
 _RATE_LIMIT = 10_000
 _RATE_WINDOW_S = 10.0
 _MAX_AGE_S = 10.0
-_MAX_OBSERVATIONS = 4
+# Fresh mints stay priced for _MAX_AGE_S. The book is much larger than a
+# launch burst so a fifth new mint cannot kill the process; the oldest row
+# is dropped when the cap is full (LivePriceSource.observe).
+_MAX_OBSERVATIONS = 256
 _INBOX_DEPTH = 16
 
 
@@ -169,6 +175,34 @@ async def _apply(
     await feed.pump_once()
 
 
+async def _deliver_frame(
+    *,
+    arrival: Arrival,
+    recorder: LiveRecorder,
+    portal: PortalFeed,
+    logs: LogsFeed,
+    portal_frames: _PushFrames,
+    logs_frames: _PushFrames,
+    mints: frozenset[str] | None,
+) -> None:
+    """Record and pump one frame. A bad frame is logged and skipped."""
+    payload = arrival.payload
+    if payload is None:
+        return
+    try:
+        recorder.record_frame({"stream": arrival.stream, "payload": payload})
+        if arrival.stream != PORTAL_STREAM:
+            await _apply(logs, logs_frames, payload)
+        elif _portal_allowed(payload, mints):
+            await _apply(portal, portal_frames, payload)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # One bad frame must not take the desk down. Risk refusals are
+        # raised inside a seat, not here.
+        log.warning("live frame skipped (%s %s)", arrival.stream, type(exc).__name__)
+
+
 async def _pump(
     *,
     clock: PinnedClock,
@@ -231,16 +265,25 @@ async def _pump(
             payload = arrival.payload
             if payload is None:
                 if arrival.failure is not None:
-                    raise arrival.failure
+                    log.error(
+                        "live paper feed halted (%s %s)",
+                        arrival.stream,
+                        type(arrival.failure).__name__,
+                    )
+                    break
                 open_streams.discard(arrival.stream)
                 continue
             clock.pin(arrival.ts)
             try:
-                recorder.record_frame({"stream": arrival.stream, "payload": payload})
-                if arrival.stream != PORTAL_STREAM:
-                    await _apply(logs, logs_frames, payload)
-                elif _portal_allowed(payload, mints):
-                    await _apply(portal, portal_frames, payload)
+                await _deliver_frame(
+                    arrival=arrival,
+                    recorder=recorder,
+                    portal=portal,
+                    logs=logs,
+                    portal_frames=portal_frames,
+                    logs_frames=logs_frames,
+                    mints=mints,
+                )
             finally:
                 clock.release()
     finally:

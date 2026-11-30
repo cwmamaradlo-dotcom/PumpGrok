@@ -93,6 +93,8 @@ class DataSettings(BaseModel):
     ws_url: str = "wss://pumpportal.fun/api/data"
     ws_max_queue: int = Field(default=16, ge=1)
     request_timeout: float = 10.0
+    # Live curve book. A full book drops the oldest mint; it does not raise.
+    observation_cap: int = Field(default=256, ge=1, le=4096)
 
     @field_validator("rest_url")
     @classmethod

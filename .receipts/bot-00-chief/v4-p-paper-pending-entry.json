@@ -1,0 +1,16 @@
+{
+  "task_id": "paper-pending-entry",
+  "bot": "bot-00-chief",
+  "branch": "cursor/paper-pending-entry-00b0",
+  "purpose": "Paper-only decoded-pending curve entries, and a live-only OD-04 review row.",
+  "status": "ready",
+  "not_verified": [
+    "No live Helius call. The round trip uses a fixture observation shaped like an RPC curve.",
+    "The fixture produced one closed paper trade, not 50."
+  ],
+  "commands": [
+    {"cmd": "make lint", "exit_code": 0},
+    {"cmd": "uv run mypy src/", "exit_code": 0},
+    {"cmd": "uv run pytest -q", "exit_code": 0}
+  ]
+}
