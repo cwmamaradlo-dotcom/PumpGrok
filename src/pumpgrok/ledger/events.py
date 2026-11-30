@@ -26,7 +26,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_serializer
 
 EventSource = Literal["paper", "replay", "manual", "live"]
 
@@ -146,6 +146,16 @@ class FillRecorded(_ClosedModel):
     curve_after_t: MoneyInt = Field(default=0, description="T1 CONFIRMING reserves, token units")
     route: str = Field(default="curve", description="fill basis; always curve (R38)")
     realised_slippage_bps: MoneyInt = 0
+    # Paper-only. Empty on replay fills so their canonical JSON is unchanged.
+    layout_status: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_blank_layout(self, handler: Any) -> dict[str, Any]:
+        raw = handler(self)
+        data = dict(raw) if isinstance(raw, dict) else {}
+        if data.get("layout_status", "") == "":
+            data.pop("layout_status", None)
+        return data
 
 
 class PositionOpened(_ClosedModel):

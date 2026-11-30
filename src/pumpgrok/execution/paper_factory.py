@@ -140,7 +140,7 @@ def _compose_live(
         raise ValueError("live composition composes only the paper ledger source")
     if type(live_source) is not LivePriceSource:
         raise ValueError("live source must be the exact LivePriceSource")
-    policy = BoundEntryPolicy(live_source, supported=(LivePriceSource,))
+    policy = BoundEntryPolicy(live_source, supported=(LivePriceSource,), paper_pending=True)
     live_source.set_observer(reserves_observer)
     return policy, live_source
 
@@ -176,8 +176,10 @@ def build_paper_adapter(
     :func:`verify_replay` bound, and the ledger source must be ``"replay"``.
     With ``live_source``, the source must be the exact :class:`LivePriceSource`
     (no subclass, no wrapper), the ledger source must be ``"paper"``, and no other
-    price source may be given. It is bound by identity and serves sells and exits;
-    its BUY reads stay refused while live RPC provenance is not admitted. With
+    price source may be given. It is bound by identity. A paper buy may use a
+    decoded live curve that is not marked VERIFIED; the fill records
+    ``layout_status=decoded_pending_review``. A replay or live-mode row is not
+    admitted by that allowance. With
     ``reserves_observer`` (live only), each reserves snapshot the live source returns
     is handed to it synchronously; it never affects admission.
     Without either, ``price_source`` (if any) serves sells and reads only, and every

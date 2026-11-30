@@ -1,7 +1,8 @@
 """Entry gate checks each snapshot's own source; exposure follows reducer cost basis.
 
-RPC-derived reserves are refused with ``data_unavailable`` while the curve
-layout is ASSUMED, decided per snapshot rather than by a constructor value.
+A paper buy on a sane rpc snapshot is stamped decoded_pending_review and does
+not mark the layout VERIFIED. A fixture label without replay authority is
+still refused.
 Exposure after a partial sell reports the cost basis the reducer keeps.
 
 BUYs that fill here do so through a verify_replay token. Refusals that need an
@@ -193,18 +194,14 @@ async def test_injected_source_cannot_forge_fixture_entry(tmp_path: Path) -> Non
     assert "FillRecorded" not in kinds
 
 
-async def test_rpc_entry_snapshot_is_refused_at_accepted(tmp_path: Path) -> None:
+async def test_rpc_entry_snapshot_is_a_pending_paper_fill(tmp_path: Path) -> None:
     adapter, clock = _harness(tmp_path, [_snap("rpc"), _snap("rpc")])
     request = _request(adapter, TICKET, side=Side.BUY, units=None)
-    with pytest.raises(OrderRejectedError) as exc_info:
-        await _place(adapter, clock, request, seat="bot-04-sniper")
-    assert exc_info.value.reason == "data_unavailable"
-    rejected = adapter._store.read(types=["OrderRejected"], limit=None)
-    assert [row["payload"]["stage"] for row in rejected] == ["ACCEPTED"]
-    assert rejected[0]["payload"]["reason"] == "data_unavailable"
-    kinds = [e["type"] for e in adapter._store.read(limit=None)]
-    assert "OrderPlaced" not in kinds
-    assert "FillRecorded" not in kinds
+    fill = await _place(adapter, clock, request, seat="bot-04-sniper")
+    assert fill.status == "filled"
+    recorded = adapter._store.read(types=["FillRecorded"], limit=None)
+    assert recorded[0]["source"] == "paper"
+    assert recorded[0]["payload"]["layout_status"] == "decoded_pending_review"
 
 
 async def test_rpc_confirmation_snapshot_is_refused_at_confirming(

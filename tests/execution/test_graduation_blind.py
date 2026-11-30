@@ -204,7 +204,7 @@ class _RpcSource:
         return CurveSnapshot(mint=mint, s_lamports=S0, t_units=T0, source="rpc")
 
 
-async def test_assumed_layout_refuses_rpc_entries(tmp_path: Path) -> None:
+async def test_paper_rpc_entry_stays_pending_review(tmp_path: Path) -> None:
     assert LAYOUT_STATUS == "VERIFIED"
     assert rpc_curve_price_allowed(curve_source="rpc", provenance=CurveProvenance.LIVE_RPC) is False
     assert (
@@ -253,12 +253,13 @@ async def test_assumed_layout_refuses_rpc_entries(tmp_path: Path) -> None:
             break
         clock.advance_to(clock.now() + 1.0)
         await asyncio.sleep(0)
-    with pytest.raises(OrderRejectedError) as exc_info:
-        await task
-    assert exc_info.value.reason == "data_unavailable"
-    kinds = [e["type"] for e in adapter._store.read(limit=None)]
-    assert "OrderPlaced" not in kinds
-    assert "FillRecorded" not in kinds
+    fill = await task
+    assert fill.status == "filled"
+    recorded = adapter._store.read(types=["FillRecorded"], limit=None)
+    assert recorded[0]["source"] == "paper"
+    assert recorded[0]["payload"]["layout_status"] == "decoded_pending_review"
+    assert LAYOUT_STATUS == "VERIFIED"
+    assert rpc_curve_price_allowed(curve_source="rpc", provenance=CurveProvenance.LIVE_RPC) is False
 
 
 def test_layout_fixture_matches_code_status() -> None:

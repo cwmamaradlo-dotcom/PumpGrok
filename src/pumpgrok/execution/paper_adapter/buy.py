@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
@@ -11,10 +12,56 @@ from pumpgrok.core.errors import OrderRejectedError
 from pumpgrok.core.idempotency import exec_place_key
 from pumpgrok.execution.curve_math import buy_out, impact_buy
 from pumpgrok.execution.deposits import opening_deposit_writer
-from pumpgrok.execution.entry_hook import EntryDenied, entry_provenance
+from pumpgrok.execution.entry_hook import EntryDenied, EntryPolicy, entry_provenance
 from pumpgrok.execution.paper_adapter.models import CurveSnapshot, _BuyConfirmed, _BuyQuote
 from pumpgrok.risk.engine import RiskDecision, order_hash_for
-from pumpgrok.tools.onchain.curve_layout import rpc_curve_price_allowed
+from pumpgrok.tools.onchain.curve_layout import buy_curve_refusal, stamp_pending_layout
+
+log = logging.getLogger(__name__)
+
+
+def _logged_buy_refusal(
+    curve: CurveSnapshot, policy: EntryPolicy | None, ledger_source: str
+) -> str | None:
+    """Refusal reason for a buy curve, logging a nonsense decoded price."""
+    refusal = buy_curve_refusal(
+        curve_source=curve.source,
+        provenance=entry_provenance(policy, curve),
+        ledger_source=ledger_source,
+        s_lamports=curve.s_lamports,
+        t_units=curve.t_units,
+    )
+    if refusal is not None and refusal.startswith("decoded price"):
+        log.warning("paper entry refused: %s", refusal)
+    return refusal
+
+
+def _layout_journal_row(
+    ts_utc: str,
+    *,
+    ledger_source: str,
+    correlation_id: str,
+    order_id: str,
+    layout: object,
+) -> dict[str, Any] | None:
+    """Journal row for a pending-layout paper fill, or None when the fill is not one."""
+    if not layout:
+        return None
+    return {
+        "ts_utc": ts_utc,
+        "source": ledger_source,
+        "correlation_id": correlation_id,
+        "idempotency_key": f"layout|{order_id}",
+        "type": "JournalNote",
+        "payload": {
+            "source": ledger_source,
+            "seat": "desk",
+            "note_kind": "note",
+            "text": f"paper fill layout_status={layout}",
+            "refs": [],
+        },
+    }
+
 
 if TYPE_CHECKING:
     from pumpgrok.core.ids import Clock, IdFactory
@@ -268,19 +315,18 @@ class _BuyMixin:
                 correlation_id=correlation_id,
             )
         # The source gate prices entries only: a stop-loss sell must still fill (INV-R-16).
-        if request.side is Side.BUY and not rpc_curve_price_allowed(
-            curve_source=curve0.source,
-            provenance=entry_provenance(self._entry_policy, curve0),
-        ):
-            raise await self._reject(
-                request,
-                request.decision_id,
-                "data_unavailable",
-                f"curve layout {curve0.source} reads are ASSUMED",
-                stage="ACCEPTED",
-                source=ledger_source,
-                correlation_id=correlation_id,
-            )
+        if request.side is Side.BUY:
+            refusal = _logged_buy_refusal(curve0, self._entry_policy, ledger_source)
+            if refusal is not None:
+                raise await self._reject(
+                    request,
+                    request.decision_id,
+                    "data_unavailable",
+                    refusal,
+                    stage="ACCEPTED",
+                    source=ledger_source,
+                    correlation_id=correlation_id,
+                )
         if curve0.complete:
             raise await self._reject(
                 request,
@@ -610,6 +656,15 @@ class _BuyMixin:
                     cash_debit=cash_debit,
                 )
             )
+        note = _layout_journal_row(
+            self._now_ts(),
+            ledger_source=ledger_source,
+            correlation_id=correlation_id,
+            order_id=order_id,
+            layout=rows[0]["payload"].get("layout_status"),
+        )
+        if note is not None:
+            rows.append(note)
         return rows
 
     def _buy_fill_row(
@@ -628,35 +683,38 @@ class _BuyMixin:
         slipped: int,
     ) -> dict[str, Any]:
         curve1 = confirmed.curve1
-        return {
+        payload: dict[str, Any] = {
+            "source": ledger_source,
+            "order_id": order_id,
+            "decision_id": request.decision_id,
+            "side": "buy",
+            "mint": request.mint,
+            "filled_lamports": confirmed.filled,
+            "filled_units": confirmed.out1,
+            "filled_fraction": str(confirmed.fraction),
+            "price_avg": str(price_avg),
+            "venue_fee_lamports": confirmed.venue_fee,
+            "network_cost_lamports": network_cost,
+            "cash_delta_lamports": -cash_debit,
+            "latency_s": str(Decimal(str(confirmed.latency_s))),
+            "venue_tx_ref": venue_tx_ref,
+            "curve_before_s": curve0.s_lamports,
+            "curve_before_t": curve0.t_units,
+            "curve_after_s": curve1.s_lamports,
+            "curve_after_t": curve1.t_units,
+            "route": "curve",
+            "realised_slippage_bps": slipped,
+        }
+        stamp_pending_layout(payload, ledger_source=ledger_source, curve_source=curve0.source)
+        row = {
             "ts_utc": self._now_ts(),
             "source": ledger_source,
             "correlation_id": correlation_id,
             "idempotency_key": f"fill|{order_id}",
             "type": "FillRecorded",
-            "payload": {
-                "source": ledger_source,
-                "order_id": order_id,
-                "decision_id": request.decision_id,
-                "side": "buy",
-                "mint": request.mint,
-                "filled_lamports": confirmed.filled,
-                "filled_units": confirmed.out1,
-                "filled_fraction": str(confirmed.fraction),
-                "price_avg": str(price_avg),
-                "venue_fee_lamports": confirmed.venue_fee,
-                "network_cost_lamports": network_cost,
-                "cash_delta_lamports": -cash_debit,
-                "latency_s": str(Decimal(str(confirmed.latency_s))),
-                "venue_tx_ref": venue_tx_ref,
-                "curve_before_s": curve0.s_lamports,
-                "curve_before_t": curve0.t_units,
-                "curve_after_s": curve1.s_lamports,
-                "curve_after_t": curve1.t_units,
-                "route": "curve",
-                "realised_slippage_bps": slipped,
-            },
+            "payload": payload,
         }
+        return row
 
     def _buy_position_row(
         self,

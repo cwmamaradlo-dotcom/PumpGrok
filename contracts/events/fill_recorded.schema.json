@@ -127,6 +127,11 @@
       "default": 0,
       "title": "Realised Slippage Bps",
       "type": "integer"
+    },
+    "layout_status": {
+      "default": "",
+      "title": "Layout Status",
+      "type": "string"
     }
   },
   "required": [

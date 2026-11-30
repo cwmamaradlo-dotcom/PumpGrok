@@ -35,7 +35,9 @@ def _gate(
 ) -> LiveGate:
     return LiveGate(
         mode="live",
-        environ={"PUMPGROK_LIVE_ENABLE": "1"} if environ is None else dict(environ),
+        environ={"PUMPGROK_LIVE_ENABLE": "1", "PUMPGROK_OD04_PROBE_REVIEW": "approved"}
+        if environ is None
+        else {"PUMPGROK_LIVE_ENABLE": "1", "PUMPGROK_OD04_PROBE_REVIEW": "approved", **environ},
         root=root,
         live_enabled=True,
         wallet_allowlist=(_WALLET,),

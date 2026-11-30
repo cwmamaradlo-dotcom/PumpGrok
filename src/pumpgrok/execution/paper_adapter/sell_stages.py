@@ -13,6 +13,7 @@ from pumpgrok.execution.curve_math import sell_out
 from pumpgrok.execution.deposits import open_deposits
 from pumpgrok.execution.paper_adapter.models import CurveSnapshot
 from pumpgrok.replay.clock import parse_ts_utc
+from pumpgrok.tools.onchain.curve_layout import stamp_pending_layout
 
 if TYPE_CHECKING:
     from pumpgrok.core.ids import Clock, IdFactory
@@ -324,34 +325,36 @@ class _SellStagesMixin:
         ledger_source: str,
         correlation_id: str,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source": ledger_source,
+            "order_id": plan.order_id,
+            "decision_id": request.decision_id,
+            "side": "sell",
+            "mint": request.mint,
+            "filled_lamports": figures.proceeds,
+            "filled_units": plan.filled_units,
+            "filled_fraction": str(figures.fraction),
+            "price_avg": str(figures.price_avg),
+            "venue_fee_lamports": figures.venue_fee,
+            "network_cost_lamports": figures.network_cost,
+            "cash_delta_lamports": figures.proceeds + refund_lamports,
+            "latency_s": str(Decimal(str(latency_s))),
+            "venue_tx_ref": figures.venue_tx_ref,
+            "curve_before_s": curve0.s_lamports,
+            "curve_before_t": curve0.t_units,
+            "curve_after_s": curve1.s_lamports,
+            "curve_after_t": curve1.t_units,
+            "route": "curve",
+            "realised_slippage_bps": figures.slipped,
+        }
+        stamp_pending_layout(payload, ledger_source=ledger_source, curve_source=curve0.source)
         return {
             "ts_utc": self._now_ts(),
             "source": ledger_source,
             "correlation_id": correlation_id,
             "idempotency_key": f"fill|{plan.order_id}",
             "type": "FillRecorded",
-            "payload": {
-                "source": ledger_source,
-                "order_id": plan.order_id,
-                "decision_id": request.decision_id,
-                "side": "sell",
-                "mint": request.mint,
-                "filled_lamports": figures.proceeds,
-                "filled_units": plan.filled_units,
-                "filled_fraction": str(figures.fraction),
-                "price_avg": str(figures.price_avg),
-                "venue_fee_lamports": figures.venue_fee,
-                "network_cost_lamports": figures.network_cost,
-                "cash_delta_lamports": figures.proceeds + refund_lamports,
-                "latency_s": str(Decimal(str(latency_s))),
-                "venue_tx_ref": figures.venue_tx_ref,
-                "curve_before_s": curve0.s_lamports,
-                "curve_before_t": curve0.t_units,
-                "curve_after_s": curve1.s_lamports,
-                "curve_after_t": curve1.t_units,
-                "route": "curve",
-                "realised_slippage_bps": figures.slipped,
-            },
+            "payload": payload,
         }
 
     def _position_closed_row(

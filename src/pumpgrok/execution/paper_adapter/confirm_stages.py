@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from pumpgrok.core.adapter import OrderRequest, Side
@@ -9,7 +10,9 @@ from pumpgrok.core.errors import OrderRejectedError, OrderUnknownError
 from pumpgrok.execution.entry_hook import EntryDenied, entry_provenance
 from pumpgrok.execution.latency import draw_latency
 from pumpgrok.execution.paper_adapter.models import CurveSnapshot
-from pumpgrok.tools.onchain.curve_layout import rpc_curve_price_allowed
+from pumpgrok.tools.onchain.curve_layout import buy_curve_refusal
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import random
@@ -198,18 +201,25 @@ class _ConfirmStagesMixin:
                 ledger_source=ledger_source,
                 correlation_id=correlation_id,
             )
-        if request.side is Side.BUY and not rpc_curve_price_allowed(
-            curve_source=curve1.source,
-            provenance=entry_provenance(self._entry_policy, curve1),
-        ):
-            raise await self._confirm_refuse(
-                request,
-                order_id=order_id,
-                reason="data_unavailable",
-                detail=f"curve layout {curve1.source} reads are ASSUMED",
+        if request.side is Side.BUY:
+            refusal = buy_curve_refusal(
+                curve_source=curve1.source,
+                provenance=entry_provenance(self._entry_policy, curve1),
                 ledger_source=ledger_source,
-                correlation_id=correlation_id,
+                s_lamports=curve1.s_lamports,
+                t_units=curve1.t_units,
             )
+            if refusal is not None:
+                if refusal.startswith("decoded price"):
+                    log.warning("paper entry refused: %s", refusal)
+                raise await self._confirm_refuse(
+                    request,
+                    order_id=order_id,
+                    reason="data_unavailable",
+                    detail=refusal,
+                    ledger_source=ledger_source,
+                    correlation_id=correlation_id,
+                )
         if forbid_complete and curve1.complete:
             raise await self._confirm_refuse(
                 request,

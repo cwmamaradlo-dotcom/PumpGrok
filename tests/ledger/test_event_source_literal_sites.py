@@ -7,15 +7,15 @@ two non-annotation duplicates below). No target module is imported: only
 Inventory (values shown post-change; owners per ownership.yaml, last match wins):
 
 Literal[...] annotation sites (exactly nine):
-- src/pumpgrok/ledger/events.py:31
+- src/pumpgrok/ledger/events.py line of EventSource (WIDENED)
   canonical EventSource, bot-02-risk (ledger/**) -> WIDENED {"paper","replay","manual","live"}
 - src/pumpgrok/execution/__init__.py:43
   bot-04-sniper (execution/**) -> NARROW (pinned)
-- src/pumpgrok/execution/paper_factory.py:129 and :170
+- src/pumpgrok/execution/paper_factory.py two NARROW sites
   bot-04-sniper (execution/**) -> NARROW (pinned, two sites one file)
 - src/pumpgrok/execution/paper_adapter/adapter.py:60
   bot-04-sniper (execution/**) -> NARROW (pinned)
-- src/pumpgrok/execution/paper_adapter/buy.py:41
+- src/pumpgrok/execution/paper_adapter/buy.py one NARROW site
   bot-04-sniper (execution/**) -> NARROW (pinned)
 - src/pumpgrok/execution/paper_adapter/marks.py:63
   bot-04-sniper (execution/**) -> NARROW (pinned)
@@ -51,7 +51,7 @@ EXPECTED_LITERAL_SITES: dict[str, list[tuple[int, tuple[str, ...]]]] = {
     "pumpgrok/execution/__init__.py": [(43, NARROW)],
     "pumpgrok/execution/paper_factory.py": [(129, NARROW), (170, NARROW)],
     "pumpgrok/execution/paper_adapter/adapter.py": [(60, NARROW)],
-    "pumpgrok/execution/paper_adapter/buy.py": [(41, NARROW)],
+    "pumpgrok/execution/paper_adapter/buy.py": [(88, NARROW)],
     "pumpgrok/execution/paper_adapter/marks.py": [(63, NARROW)],
     "pumpgrok/tools/portfolio/ledger_read.py": [(30, NARROW)],
     "pumpgrok/tools/portfolio/ledger_write.py": [(38, NARROW)],
