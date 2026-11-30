@@ -2,17 +2,19 @@
 #   docker compose config --quiet                 # validate
 #   docker compose build pumpgrok
 #   docker compose up -d desk-gateway            # desk gateway on 127.0.0.1:8787 (paper only)
-#   docker compose up -d pumpgrok                 # long-running serve: replays the
-#                                                 # recorded dataset in a loop and
-#                                                 # serves /livez, /readyz and /metrics
+#   docker compose up -d pumpgrok                 # long-running live-data paper desk:
+#                                                 # source=paper into var/ledger.sqlite,
+#                                                 # /livez, /readyz and /metrics
 #   docker compose run --rm pumpgrok run --mode paper --once --replay tests/fixtures/replay/smoke
 #                                                 # Phase 1 criterion 4 one-shot
 #
-# The pumpgrok service runs `run --mode paper --serve --replay <dataset>` (D1/D19-5):
-# a long-running loop over a recorded dataset, labelled ledger_source=replay, with
-# /livez, /readyz and /metrics on 127.0.0.1:8080. Restart policy unless-stopped applies
-# to this serve path only (D1/D9 supersede the old no-restart rule); the one-shot
-# form above still runs a single cycle and exits 0 (Phase 1 criterion 4 intact).
+# The pumpgrok service runs `run --mode paper --live-paper`: the continuous
+# live-data paper desk, ledger_source=paper, with /livez, /readyz and /metrics
+# on 127.0.0.1:8080. It needs the paper onboarding inputs and an RPC endpoint
+# (PUMPGROK_RPC__API_KEY for a paid provider; the URL stays keyless). Restart
+# policy unless-stopped applies to this path. The one-shot form above still
+# runs a single replay cycle and exits 0. The bundled fixture loop is the
+# `replay` profile (`pumpgrok-replay`), not the default service.
 # Liveness is the /livez probe below (stdlib urllib; no curl in slim images).
 #
 # Bind-mount ownership: the container runs as the non-root `pumpgrok` user while
@@ -36,12 +38,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    command: ["run", "--mode", "paper", "--serve", "--replay", "tests/fixtures/replay/smoke"]
+    command: ["run", "--mode", "paper", "--live-paper"]
     environment:
       PUMPGROK_PROFILE: "${PUMPGROK_PROFILE:-paper}"
-      # D19-5/HOST-16 gate: the live-data paper root lands only with Phase 15
-      # plus the OD-04 probe review. Until then this stays "pending" and the
-      # desk runs the bundled fixture replay loop above.
+      # Paper only. The RPC URL stays keyless; a paid provider key is
+      # PUMPGROK_RPC__API_KEY and is sent as a header, never placed in the URL.
       PUMPGROK_OD04_PROBE_REVIEW: "pending"
       PUMPGROK_STATE_DIR: "/app/var"
       PUMPGROK_HEALTH__HOST: "0.0.0.0"

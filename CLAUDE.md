@@ -53,6 +53,7 @@ here. Full gate bundle is `make check` (see `Makefile`).
 - `./scripts/check.sh` runs the repo consistency checks referenced by `Makefile`.
 - `uv run pumpgrok run --mode paper --once --replay tests/fixtures/replay/smoke` runs one offline paper cycle over `tests/fixtures/replay/smoke` (see `src/pumpgrok/cli/verbs_state.py`).
 - `uv run pumpgrok run --mode paper --serve --replay tests/fixtures/replay/smoke` serves `/healthz` and `/metrics` in a replay loop; `src/pumpgrok/cli/verbs_state.py` requires `--replay <dir>` without `--once` for `run --serve`.
+- `uv run pumpgrok run --mode paper --live-paper` runs the continuous live-data paper desk and writes `source=paper` to `var/ledger.sqlite` (`src/pumpgrok/supervisor/continuous_paper.py`). `run --mode live` still exits 3.
 - `uv run pumpgrok doctor` prints effective config and killswitch state via `src/pumpgrok/cli/verbs_ops.py`.
 
 ## Architecture

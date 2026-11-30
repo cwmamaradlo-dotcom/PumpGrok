@@ -4,6 +4,10 @@ Only this module opens a network socket. Callers receive a transport from
 ``make_read_transport`` or an async iterator from ``open_websocket``. Frames are
 redacted before they are recorded: header values are dropped, and query
 parameters named api-key, key or token are replaced with REDACTED.
+
+Paid RPC keys travel only in the ``x-api-key`` header, the same header the
+main JSON-RPC client sends. Endpoints stay keyless. HTTP 429 backs off and
+retries; the key is never placed in a URL, a log line, or an error.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any, NamedTuple, Protocol
 
 import httpx
+from pydantic import SecretStr
 from websockets.asyncio.client import connect
 
 from pumpgrok.datafeed.readonly import (
@@ -48,6 +53,11 @@ _DROPPED_KEYS = frozenset(
 _HTTP_TIMEOUT_S = 10.0
 _WS_MAX_QUEUE = 16
 _PROXY_ENV_NAMES = ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+_AUTH_HEADER = "x-api-key"
+# One try plus three retries. 429 waits 0.25s, 0.5s, then 1s.
+_STATUS_ATTEMPTS = 4
+_BACKOFF_BASE_S = 0.25
+_BACKOFF_CAP_S = 2.0
 
 
 def _env_proxy() -> str | None:
@@ -66,6 +76,83 @@ def _env_proxy() -> str | None:
         if value:
             return value
     return None
+
+
+class FeedTransportError(RuntimeError):
+    """Redacted feed failure. The message names a status, never a URL or a key."""
+
+
+def auth_headers(api_key: SecretStr | None) -> dict[str, str]:
+    """The ``x-api-key`` header, or nothing when no key is configured.
+
+    An empty secret sends no header, so keyless public RPC stays unchanged.
+    The secret value is not logged and is not copied into the endpoint.
+    """
+    if api_key is None:
+        return {}
+    value = api_key.get_secret_value()
+    if not value:
+        return {}
+    return {_AUTH_HEADER: value}
+
+
+def _backoff_s(attempt: int) -> float:
+    """Seconds to wait after 429 number ``attempt`` (1-based)."""
+    delay = _BACKOFF_BASE_S
+    for _ in range(max(attempt - 1, 0)):
+        delay *= 2.0
+    if delay > _BACKOFF_CAP_S:
+        return _BACKOFF_CAP_S
+    return delay
+
+
+def _status_of(exc: BaseException) -> int | None:
+    """HTTP status on a handshake or response error, when the object carries one."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int):
+        return status
+    return None
+
+
+def _connect_kwargs(headers: Mapping[str, str]) -> dict[str, object]:
+    """Socket kwargs. The auth header is omitted entirely when there is no key."""
+    kwargs: dict[str, object] = {"proxy": _env_proxy(), "max_queue": _WS_MAX_QUEUE}
+    if headers:
+        kwargs["additional_headers"] = dict(headers)
+    return kwargs
+
+
+async def _enter_socket(
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    clock: Clock,
+    connect_fn: Callable[..., Any] | None = None,
+) -> tuple[Any, Any]:
+    """Open one websocket, backing off on HTTP 429. Other statuses fail closed.
+
+    The raised error names the status only. The endpoint and the key are not
+    included, and the underlying handshake error is not chained.
+    """
+    opener: Callable[..., Any] = connect if connect_fn is None else connect_fn
+    kwargs = _connect_kwargs(headers)
+    last_status = 0
+    for attempt in range(1, _STATUS_ATTEMPTS + 1):
+        context = opener(url, **kwargs)
+        try:
+            socket = await context.__aenter__()
+        except Exception as exc:
+            status = _status_of(exc)
+            if status == 429 and attempt < _STATUS_ATTEMPTS:
+                last_status = status
+                await clock.sleep(_backoff_s(attempt))
+                continue
+            if status is not None:
+                raise FeedTransportError(f"websocket rejected status={status}") from None
+            raise
+        return context, socket
+    raise FeedTransportError(f"websocket rejected status={last_status}")
 
 
 class _FrameRecorder(Protocol):
@@ -105,37 +192,85 @@ def _object_payload(raw: object) -> dict[str, object]:
 
 
 class HttpxJsonRpc:
-    """JSON-RPC POST over httpx. Constructed only by ``make_read_transport``."""
+    """JSON-RPC POST over httpx. Constructed only by ``make_read_transport``.
+
+    A configured key is sent as ``x-api-key`` and never appended to the URL.
+    HTTP 429 retries with backoff on the injected clock. Failures name the
+    status only.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: SecretStr | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        self._headers = auth_headers(api_key)
+        self._clock = clock if clock is not None else WallClock()
 
     async def send(self, url: str, frame: dict[str, object]) -> object:
-        async with httpx.AsyncClient(
-            timeout=_HTTP_TIMEOUT_S, trust_env=False, proxy=_env_proxy()
-        ) as client:
-            response = await client.post(url, json=frame)
-            response.raise_for_status()
-            body = response.json()
+        body: object | None = None
+        for attempt in range(1, _STATUS_ATTEMPTS + 1):
+            try:
+                async with httpx.AsyncClient(
+                    timeout=_HTTP_TIMEOUT_S, trust_env=False, proxy=_env_proxy()
+                ) as client:
+                    response = await client.post(url, json=frame, headers=self._headers)
+            except httpx.HTTPError:
+                raise FeedTransportError("rpc http failed") from None
+            status = response.status_code
+            if status == 429 and attempt < _STATUS_ATTEMPTS:
+                await self._clock.sleep(_backoff_s(attempt))
+                continue
+            if status >= 400:
+                raise FeedTransportError(f"rpc http failed status={status}")
+            try:
+                body = response.json()
+            except ValueError:
+                raise FeedTransportError("rpc http failed") from None
+            break
         if not isinstance(body, dict):
-            raise RuntimeError("JSON-RPC response is not an object")
+            raise FeedTransportError("rpc http failed")
         return body
 
 
-def make_read_transport(endpoint: str) -> ReadTransport:
-    """The only socket factory. Validates the endpoint, then builds the HTTP transport."""
+def make_read_transport(
+    endpoint: str,
+    *,
+    api_key: SecretStr | None = None,
+    clock: Clock | None = None,
+) -> ReadTransport:
+    """The only socket factory. Validates the endpoint, then builds the HTTP transport.
+
+    ``api_key`` is sent as a header. The endpoint must stay keyless; validation
+    rejects a key embedded in the URL.
+    """
     _validate_endpoint(endpoint)
-    return HttpxJsonRpc()
+    return HttpxJsonRpc(api_key=api_key, clock=clock)
 
 
-async def open_websocket(url: str, *, stream: str) -> AsyncIterator[object]:
+async def open_websocket(
+    url: str,
+    *,
+    stream: str,
+    api_key: SecretStr | None = None,
+    clock: Clock | None = None,
+) -> AsyncIterator[object]:
     """Open one read-only websocket and yield each decoded inbound message.
 
     ``stream`` names the feed (portal or logs) so a test double can route frames.
     The real opener does not use it beyond requiring the caller to name the feed.
+    ``api_key``, when set, is the RPC provider key and is sent only as a header.
     """
     del stream
     _validate_endpoint(url)
-    async with connect(url, proxy=_env_proxy(), max_queue=_WS_MAX_QUEUE) as socket:
+    used = clock if clock is not None else WallClock()
+    context, socket = await _enter_socket(url, headers=auth_headers(api_key), clock=used)
+    try:
         async for message in socket:
             yield message
+    finally:
+        await context.__aexit__(None, None, None)
 
 
 _ACK_TIMEOUT_S = 15.0
@@ -161,11 +296,13 @@ class WebsocketSession:
         *,
         clock: Clock | None = None,
         connect_fn: Callable[..., Any] | None = None,
+        api_key: SecretStr | None = None,
     ) -> None:
         _validate_endpoint(url)
         self._url = url
         self._clock = clock if clock is not None else WallClock()
         self._connect_fn = connect_fn
+        self._headers = auth_headers(api_key)
         self._context: Any = None
         self._socket: Any = None
         self._reader: asyncio.Task[None] | None = None
@@ -179,9 +316,12 @@ class WebsocketSession:
     async def _ensure(self) -> Any:
         if self._socket is not None:
             return self._socket
-        factory = self._connect_fn if self._connect_fn is not None else connect
-        self._context = factory(self._url, proxy=_env_proxy(), max_queue=_WS_MAX_QUEUE)
-        self._socket = await self._context.__aenter__()
+        self._context, self._socket = await _enter_socket(
+            self._url,
+            headers=self._headers,
+            clock=self._clock,
+            connect_fn=self._connect_fn,
+        )
         self._reader = asyncio.create_task(self._read())
         return self._socket
 

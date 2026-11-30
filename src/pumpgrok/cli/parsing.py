@@ -74,6 +74,12 @@ def _add_run(verbs: _VerbsAction, mode_option: _Parser) -> None:
         "--record", metavar="DATASET", default=None, help="record a live-paper dataset"
     )
     run.add_argument(
+        "--live-paper",
+        action="store_true",
+        dest="live_paper",
+        help="run the paper desk on the live feed, writing source=paper to var/ledger.sqlite",
+    )
+    run.add_argument(
         "--duration", metavar="SECONDS", default=None, type=int, help="record duration in seconds"
     )
     run.add_argument(

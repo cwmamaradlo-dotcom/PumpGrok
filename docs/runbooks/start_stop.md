@@ -12,7 +12,7 @@ docker compose run --rm pumpgrok run --mode paper --once --replay tests/fixtures
 docker compose down
 ```
 
-`up --build` starts the single `pumpgrok` service. `ps` and `logs` confirm it is up and serving. The one-shot replay proves the running image still completes a cycle. `down` stops it.
+`up --build` starts the single `pumpgrok` service on `run --mode paper --live-paper` (live-data paper, `source=paper` in `var/ledger.sqlite`). The bundled fixture loop is the `replay` profile. `ps` and `logs` confirm it is up and serving. The one-shot replay proves the running image still completes a cycle. `down` stops it.
 
 ## What start and stop do
 

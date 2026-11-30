@@ -1,8 +1,8 @@
-"""HOST-16: compose desk stays on the bundled fixture; live root gated.
+"""Compose default is continuous live-data paper. The fixture loop is opt-in.
 
-D19-5: the live-data paper root lands only with Phase 15 plus the OD-04 probe
-review. Until then the default desk service runs the bundled fixture replay
-command, no service carries --live-paper, and the OD-04 gate is not approved.
+The default desk service runs `run --mode paper --live-paper` and writes
+source=paper. The bundled fixture command lives only on the replay profile.
+Live trading is not the compose command.
 """
 
 from __future__ import annotations
@@ -20,15 +20,17 @@ def _command(name: str) -> str:
     return " ".join(str(x) for x in _services[name].get("command", []))
 
 
-def test_default_desk_runs_bundled_fixture() -> None:
+def test_default_desk_runs_live_paper() -> None:
     command = _command("pumpgrok")
-    assert "--replay" in command
-    assert FIXTURE in command
+    assert "--live-paper" in command
+    assert "--mode paper" in command
+    assert "--replay" not in command
+    assert "--mode live" not in command
 
 
-def test_no_live_paper_anywhere() -> None:
-    text = Path("docker-compose.yml").read_text(encoding="utf-8")
-    assert "--live-paper" not in text
+def test_fixture_loop_is_not_the_default() -> None:
+    command = _command("pumpgrok")
+    assert FIXTURE not in command
 
 
 def test_live_paper_gated_on_od04_review() -> None:

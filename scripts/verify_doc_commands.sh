@@ -13,9 +13,9 @@
 #         orchestrator's job; target names are verified to exist in the
 #         Makefile instead), installs (uv sync needs network), the whole-repo
 #         check.sh (Phase 7 hard constraint 1), docker (needs a daemon).
-#   SKIP  run --serve and any other long-lived process: NEVER executed.
-#         Instead the required flags are verified in the output of
-#         `uv run pumpgrok run --help`.
+#   SKIP  run --serve, run --live-paper, and any other long-lived process:
+#         NEVER executed. Instead the required flags are verified in the
+#         output of `uv run pumpgrok run --help`.
 #
 # Fail-closed: curl/wget/ssh or any command outside the offline allowlist
 # fails the script. No network is used by this script beyond loopback probes
@@ -154,6 +154,18 @@ $cmd
                 skip_line "$cmd" "whole-repo instruction lint is the orchestrator's job (Phase 7 constraint 1); script present and executable"
             else
                 fail_line "$cmd" "documented script missing or not executable"
+            fi
+            ;;
+        *--live-paper*)
+            # NEVER execute the live-data paper desk. Verify the flag exists.
+            help_out="$(cd "$ROOT" && uv run pumpgrok run --help 2>&1)" || {
+                fail_line "$cmd" "cannot verify live-paper flag: 'uv run pumpgrok run --help' failed"
+                return 0
+            }
+            if printf '%s' "$help_out" | grep -q -- '--live-paper'; then
+                skip_line "$cmd" "long-lived live-data paper desk; never executed (flag --live-paper verified in 'uv run pumpgrok run --help')"
+            else
+                fail_line "$cmd" "docs promise --live-paper but 'uv run pumpgrok run --help' lacks the flag"
             fi
             ;;
         *--serve*)

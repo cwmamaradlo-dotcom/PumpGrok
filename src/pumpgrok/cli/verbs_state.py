@@ -165,7 +165,7 @@ def _run_record(args: argparse.Namespace, settings: Settings) -> int:
     from pumpgrok.datafeed import feed_loop  # noqa: PLC0415
 
     try:
-        transport = datafeed_transport.make_read_transport(endpoint)
+        transport = datafeed_transport.make_read_transport(endpoint, api_key=settings.rpc.api_key)
     except ValueError as exc:
         raise UsageError("run --record endpoint is invalid") from exc
     dataset_dir = Path("var") / "datasets" / name
@@ -182,6 +182,7 @@ def _run_record(args: argparse.Namespace, settings: Settings) -> int:
             limits=settings.limits,
             rng_seed=settings.replay.seed,
             portal_ws_url=settings.data.ws_url,
+            api_key=settings.rpc.api_key,
         )
     except DatasetConflict as exc:
         _say(sys.stderr, f"usage error: {exc.message}")
@@ -260,6 +261,8 @@ def _record_dataset(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _run(args: argparse.Namespace, settings: Settings) -> int:
+    if getattr(args, "live_paper", False):
+        return _run_live_paper(args, settings)
     if getattr(args, "record", None) is not None and getattr(args, "duration", None):
         return _run_record(args, settings)
     if getattr(args, "record", None) is not None:
@@ -272,8 +275,46 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
     return _skip_cycle(Path(args.replay), settings, wake_mode)
 
 
+def _run_live_paper(args: argparse.Namespace, settings: Settings) -> int:
+    """Continuous paper on the live feed. Writes source=paper to the gate ledger.
+
+    ``--mode live`` is refused by the live gate (exit 3) before this starts.
+    Paper inputs are required, the same gate as any non-checkpoint paper start.
+    """
+    if args.replay or args.serve or args.record is not None or args.duration is not None:
+        raise UsageError(
+            "run --live-paper cannot be combined with --replay, --serve, --record or --duration"
+        )
+    blocked, _wake_mode = _run_start_block(args, settings)
+    if blocked is not None:
+        return blocked
+    endpoints = settings.rpc.endpoints
+    if not endpoints:
+        raise UsageError("run --live-paper needs an RPC endpoint")
+    from pumpgrok.supervisor.continuous_paper import serve_live_paper  # noqa: PLC0415
+
+    port = health_port(settings, once=bool(args.once))
+    try:
+        return serve_live_paper(
+            endpoint=endpoints[0],
+            api_key=settings.rpc.api_key,
+            budget=settings.risk,
+            limits=settings.limits,
+            exits=settings.exits,
+            seed=settings.replay.seed,
+            once=bool(args.once),
+            portal_ws_url=settings.data.ws_url,
+            host=settings.health.host,
+            port=port,
+        )
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+
+
 def _mode_refusal(args: argparse.Namespace) -> int | None:
     """Exit code refusing a `run` argument combination this release does not run, or None."""
+    if getattr(args, "live_paper", False):
+        return None
     if args.record is None and args.duration is not None:
         return _not_implemented("run --record")
     if args.serve:

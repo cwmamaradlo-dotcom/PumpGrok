@@ -18,7 +18,7 @@ ATA rent (FEE-01): with ``rent_rpc`` the rent-exempt minimum is read from RPC on
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -245,6 +245,8 @@ async def build_live_paper_root(
     max_age_s: float,
     max_observations: int,
     rent_rpc: RentRpc | None = None,
+    handler: Callable[[Event], Awaitable[None]] | None = None,
+    killswitch_dir: Path | None = None,
 ) -> LivePaperRoot:
     """Build the live-data paper root over a read-only ``endpoint`` and ``transport``.
 
@@ -282,11 +284,12 @@ async def build_live_paper_root(
         reserves = ReservesCache(capacity=RESERVES_CACHE_CAPACITY)
         bridge = build_observation_bridge(
             clock=clock,
-            handler=_no_event_consumers,
+            handler=handler if handler is not None else _no_event_consumers,
             dlq=_dead_letter,
             recorder=LiveRecorder(data_dir / TICKS_DIR, clock=clock),
             price=prices,
         )
+        latch_dir = killswitch_dir if killswitch_dir is not None else data_dir
         risk = RiskEngine(
             store=store,
             budget=budget,
@@ -294,7 +297,7 @@ async def build_live_paper_root(
             clock=clock,
             limits=limits,
             mode="paper",
-            killswitch_path=killswitch_file(data_dir),
+            killswitch_path=killswitch_file(latch_dir),
             get_reserves=reserves.get,
         )
         adapter = build_paper_adapter(
