@@ -14,6 +14,7 @@ import asyncio
 import logging
 import signal
 import tempfile
+import traceback
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, closing
@@ -59,6 +60,9 @@ _MAX_AGE_S = 10.0
 # is dropped when the cap is full (LivePriceSource.observe).
 _MAX_OBSERVATIONS = 256
 _INBOX_DEPTH = 16
+# First skip, then every 32nd, so a repeating frame error stays visible
+# without a line per frame.
+_SKIP_LOG_EVERY = 32
 
 
 class PinnedClock:
@@ -134,8 +138,16 @@ async def _no_event_consumers(_event: Event) -> None:
     """Curve ticks reach the dataset through the recorder, not an event consumer."""
 
 
+_bus_drops: dict[str, int] = {}
+
+
 def _refuse_dead_letter(event: Event) -> None:
-    raise RuntimeError(f"record session has no dead-letter sink for {event.kind}")
+    """A full lane must not abort the recording pump. The frame is already stored."""
+    kind = str(event.kind)
+    count = _bus_drops.get(kind, 0) + 1
+    _bus_drops[kind] = count
+    if count == 1 or count % _SKIP_LOG_EVERY == 0:
+        log.warning("record bus dropped %s count=%d", kind, count)
 
 
 def _take_next(inboxes: dict[str, asyncio.Queue[Arrival]], last: str) -> Arrival | None:
@@ -175,6 +187,42 @@ async def _apply(
     await feed.pump_once()
 
 
+class _SkipLog:
+    """Rate-limited count of frames the pump skipped, keyed by stream."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+
+    def note(self, stream: str, exc: BaseException) -> None:
+        count = self.counts.get(stream, 0) + 1
+        self.counts[stream] = count
+        if count != 1 and count % _SKIP_LOG_EVERY != 0:
+            return
+        log.warning(
+            "live frame skipped (%s %s) count=%d: %s | %s",
+            stream,
+            type(exc).__name__,
+            count,
+            exc,
+            _short_exc(exc),
+        )
+
+
+def _short_exc(exc: BaseException) -> str:
+    """The exception message plus the last few traceback lines, on one line."""
+    lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    kept = [line.strip() for line in lines if line.strip()]
+    return " ".join(kept[-3:])[:500]
+
+
+_SKIP_LOG = _SkipLog()
+
+
+def note_frame_skip(stream: str, exc: BaseException) -> None:
+    """Record one skipped frame. The message and a short traceback are rate-limited."""
+    _SKIP_LOG.note(stream, exc)
+
+
 async def _deliver_frame(
     *,
     arrival: Arrival,
@@ -200,7 +248,7 @@ async def _deliver_frame(
     except Exception as exc:
         # One bad frame must not take the desk down. Risk refusals are
         # raised inside a seat, not here.
-        log.warning("live frame skipped (%s %s)", arrival.stream, type(exc).__name__)
+        note_frame_skip(arrival.stream, exc)
 
 
 async def _pump(
@@ -364,25 +412,28 @@ async def _record_session(
                     bridge=bridge,
                     limiter=limiter,
                 )
-                await _pump(
-                    clock=pinned,
-                    arrivals=clock,
-                    deadline=deadline,
-                    portal=portal,
-                    logs=logs,
-                    recorder=recorder,
-                    portal_frames=portal_frames,
-                    logs_frames=logs_frames,
-                    portal_socket=feed_transport.open_websocket(
-                        portal_ws_url, stream=PORTAL_STREAM, clock=clock
+                await _started(
+                    bridge.bus,
+                    _pump(
+                        clock=pinned,
+                        arrivals=clock,
+                        deadline=deadline,
+                        portal=portal,
+                        logs=logs,
+                        recorder=recorder,
+                        portal_frames=portal_frames,
+                        logs_frames=logs_frames,
+                        portal_socket=feed_transport.open_websocket(
+                            portal_ws_url, stream=PORTAL_STREAM, clock=clock
+                        ),
+                        logs_socket=feed_transport.open_websocket(
+                            _ws_url(endpoint),
+                            stream=LOGS_STREAM,
+                            api_key=api_key,
+                            clock=clock,
+                        ),
+                        mints=mints,
                     ),
-                    logs_socket=feed_transport.open_websocket(
-                        _ws_url(endpoint),
-                        stream=LOGS_STREAM,
-                        api_key=api_key,
-                        clock=clock,
-                    ),
-                    mints=mints,
                 )
             recorder.seal(portal.gaps, logs.gaps)
         finally:
@@ -520,6 +571,35 @@ def _task_error(task: asyncio.Task[object]) -> BaseException | None:
     return None
 
 
+async def _started(bus: Any, work: Awaitable[None]) -> None:
+    """Run ``work`` while ``bus`` delivers. Shutdown runs even when ``work`` fails.
+
+    The live paper root builds the bus and never used to start it. Priority-1
+    trades then queued until the lane cap, and the dead-letter sink raised
+    ``RuntimeError`` on every later frame. Curve ticks (priority 2) were
+    stored and never handed to the strategy.
+    """
+    await bus.start()
+    try:
+        await work
+    finally:
+        await bus.shutdown()
+
+
+async def _dispatch_pump(
+    *,
+    once: bool,
+    pump: Coroutine[Any, Any, None],
+    side: Coroutine[Any, Any, None] | None,
+) -> None:
+    if side is not None:
+        await _run_with_companion(pump, side, until_stopped=not once)
+    elif once:
+        await pump
+    else:
+        await _pump_until_stopped(pump)
+
+
 async def _run_with_companion(
     pump: Coroutine[Any, Any, None],
     companion: Coroutine[Any, Any, None],
@@ -576,6 +656,7 @@ async def _serve(
     event_handler: Callable[[Any], Any] | None = None,
     killswitch_dir: Path | None = None,
     companion: Callable[[Any], Coroutine[Any, Any, None]] | None = None,
+    on_curve: Callable[[Any], None] | None = None,
 ) -> None:
     """Serve the live-data paper desk: subscribe on the sockets, then pump them.
 
@@ -613,6 +694,7 @@ async def _serve(
         max_observations=max_observations,
         handler=cast("Callable[[Event], Awaitable[None]] | None", event_handler),
         killswitch_dir=killswitch_dir,
+        on_curve=on_curve,
     )
     try:
         pinned = PinnedClock(clock)
@@ -671,12 +753,7 @@ async def _serve(
                 mints=None,
             )
             side = companion(root) if companion is not None else None
-            if side is not None:
-                await _run_with_companion(pump, side, until_stopped=not once)
-            elif once:
-                await pump
-            else:
-                await _pump_until_stopped(pump)
+            await _started(root.bridge.bus, _dispatch_pump(once=once, pump=pump, side=side))
     finally:
         root.close()
         await routed.aclose()
@@ -701,6 +778,7 @@ def serve_once(
     event_handler: Callable[[Any], Any] | None = None,
     killswitch_dir: Path | None = None,
     companion: Callable[[Any], Coroutine[Any, Any, None]] | None = None,
+    on_curve: Callable[[Any], None] | None = None,
 ) -> int:
     """Build the live-data paper root, subscribe on the sockets and pump live frames.
 
@@ -727,6 +805,7 @@ def serve_once(
             event_handler=event_handler,
             killswitch_dir=killswitch_dir,
             companion=companion,
+            on_curve=on_curve,
         )
     )
     return 0

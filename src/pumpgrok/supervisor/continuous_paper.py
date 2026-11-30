@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -29,9 +29,11 @@ from pydantic import SecretStr
 
 from pumpgrok.config.settings import ExitsSettings
 from pumpgrok.core.adapter import OrderRequest, Side
+from pumpgrok.core.errors import OrderRejectedError
 from pumpgrok.core.ids import IdFactory
 from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.datafeed import transport as datafeed_transport
+from pumpgrok.datafeed.events import CurveObservation
 from pumpgrok.datafeed.price import LivePriceSource
 from pumpgrok.events.models import Event
 from pumpgrok.execution.paper_adapter import PaperAdapter
@@ -68,6 +70,11 @@ _MAX_RESERVE = 10**24
 # Strategy ticks waiting for the next sniper cycle. Newest wins; the book stays bounded.
 _TICK_INBOX_CAP = 1024
 _PROGRESS_EVERY = 30
+# First drop or skip, then every 32nd, so a repeating cause stays visible.
+_LOG_EVERY = 32
+# Per-mint watermarks and the tape handed to decide(). Both stay bounded.
+_MINT_MARK_CAP = 4096
+_TAPE_CAP = 4096
 # Inside the declared bounds. The operator's active param set overrides it.
 _DEFAULT_PARAMS: dict[str, dict[str, Any]] = {"momentum_breakout": {"breakout_bps": 500}}
 
@@ -105,6 +112,39 @@ def tick_from_event(event: Event) -> Tick | None:
     return Tick(ts=ts, mint=mint, price_lamports=price)
 
 
+def tick_from_observation(observation: CurveObservation) -> Tick | None:
+    """One strategy tick from a live curve observation, or None when it cannot be priced."""
+    sol = _reserve(observation.s_lamports)
+    tokens = _reserve(observation.t_units)
+    if sol is None or tokens is None or not observation.mint.strip():
+        return None
+    price = (sol * _PRICE_SCALE) // tokens
+    if price <= 0:
+        return None
+    try:
+        ts = parse_ts_utc(observation.ts_utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return Tick(ts=ts, mint=observation.mint, price_lamports=price)
+
+
+class TickInbox:
+    """Bounded queue of strategy ticks. A full inbox drops the oldest and counts it."""
+
+    def __init__(self, cap: int = _TICK_INBOX_CAP) -> None:
+        self.ticks: deque[Tick] = deque()
+        self.dropped = 0
+        self._cap = cap
+
+    def push(self, tick: Tick) -> None:
+        if len(self.ticks) >= self._cap:
+            self.ticks.popleft()
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % _LOG_EVERY == 0:
+                log.warning("paper tick inbox full; dropped %d oldest", self.dropped)
+        self.ticks.append(tick)
+
+
 class _LiveCurves:
     """Exit-rule curve reads over the live price source. No graduation cache."""
 
@@ -134,6 +174,7 @@ async def run_guarded_ticks(
     stay inside the seat and are not swallowed here.
     """
     done = 0
+    failures = 0
     while True:
         try:
             await tick()
@@ -143,7 +184,14 @@ async def run_guarded_ticks(
             log.error("live paper halted: ledger inconsistent")
             return 1
         except Exception as exc:
-            log.warning("live paper tick failed (%s); desk continues", type(exc).__name__)
+            failures += 1
+            if failures == 1 or failures % _LOG_EVERY == 0:
+                log.warning(
+                    "live paper tick failed (%s): %s; desk continues (failures=%d)",
+                    type(exc).__name__,
+                    exc,
+                    failures,
+                )
         done += 1
         if done % _PROGRESS_EVERY == 0:
             extra = status() if status is not None else ""
@@ -177,8 +225,13 @@ class PaperSession:
         self._clock = clock
         self._adapter = adapter
         self._risk = risk
+        self._budget = budget
         self._inbox: deque[Tick] = inbox if inbox is not None else deque()
         self._ticks: list[Tick] = []
+        self._last_by_mint: OrderedDict[str, float] = OrderedDict()
+        self.dropped_ticks = 0
+        self.skipped_signals = 0
+        self._skip_seq = 0
         merged = {key: dict(value) for key, value in _DEFAULT_PARAMS.items()}
         for key, value in (params or {}).items():
             merged.setdefault(key, {}).update(value)
@@ -275,37 +328,130 @@ class PaperSession:
         return level
 
     def _drain(self) -> list[Intent]:
-        """Step every queued tick once. A backwards stamp is dropped."""
+        """Step every queued tick once. A backwards stamp is dropped per mint."""
         intents: list[Intent] = []
-        last = self._ticks[-1].ts if self._ticks else None
         while self._inbox:
             tick = self._inbox.popleft()
-            if last is not None and tick.ts < last:
+            if not self._admit(tick):
                 continue
-            last = tick.ts
             self._ticks.append(tick)
-            tape = tuple(self._ticks)
-            for strategy_id, strategy in self._strategies.items():
-                strategy.on_tick(tick)
-                intent = strategy.decide(
-                    StrategyContext(
-                        tape=tape,
-                        params=dict(self._params.get(strategy_id, {})),
-                        now=tick.ts,
-                    )
-                )
-                if intent is None:
-                    continue
-                if intent.strategy_id != strategy_id:
-                    log.warning("strategy intent id mismatch; dropped")
-                    continue
-                try:
-                    self._allocation.spend(intent.strategy_id, intent.size_lamports)
-                except AllocationError:
-                    log.warning("strategy intent over slice; dropped")
-                    continue
-                intents.append(intent)
+            extra = len(self._ticks) - _TAPE_CAP
+            if extra > 0:
+                del self._ticks[:extra]
+            intents.extend(self._intents_for(tick))
         return intents
+
+    def _admit(self, tick: Tick) -> bool:
+        """Keep a tick whose stamp is not behind that mint's last accepted stamp."""
+        last = self._last_by_mint.get(tick.mint)
+        if last is not None and tick.ts < last:
+            self.dropped_ticks += 1
+            if self.dropped_ticks == 1 or self.dropped_ticks % _LOG_EVERY == 0:
+                log.warning(
+                    "paper tick dropped mint=%s behind last; dropped=%d",
+                    tick.mint,
+                    self.dropped_ticks,
+                )
+            return False
+        self._last_by_mint[tick.mint] = tick.ts
+        self._last_by_mint.move_to_end(tick.mint)
+        while len(self._last_by_mint) > _MINT_MARK_CAP:
+            self._last_by_mint.popitem(last=False)
+        return True
+
+    def _intents_for(self, tick: Tick) -> list[Intent]:
+        tape = tuple(self._ticks)
+        found: list[Intent] = []
+        for strategy_id, strategy in self._strategies.items():
+            strategy.on_tick(tick)
+            context = StrategyContext(
+                tape=tape,
+                params=dict(self._params.get(strategy_id, {})),
+                now=tick.ts,
+            )
+            intent = strategy.decide(context)
+            prepared = None if intent is None else self._prepare(intent, strategy_id)
+            if prepared is not None:
+                found.append(prepared)
+        return found
+
+    def _prepare(self, intent: Intent, strategy_id: str) -> Intent | None:
+        if intent.strategy_id != strategy_id:
+            self._journal_skip(intent, "strategy id mismatch")
+            return None
+        sized = self._sized(intent)
+        if sized is None:
+            return None
+        try:
+            self._allocation.spend(sized.strategy_id, sized.size_lamports)
+        except AllocationError as exc:
+            self._journal_skip(sized, f"sizing {exc}")
+            return None
+        return sized
+
+    def _sized(self, intent: Intent) -> Intent | None:
+        """Lift a stub buy up to the risk minimum, still inside the trade cap.
+
+        The baseline strategies ask for 0.001 SOL. The engine refuses a buy
+        below ``min_trade_lamports`` (0.01 SOL) and only caps a size down, so
+        that stub can never become an entry. The lifted size stays inside
+        ``max_trade_fraction`` and ``max_token_fraction``. A cap that cannot
+        hold the minimum is journaled and not sent.
+        """
+        if intent.side != "buy":
+            return intent
+        equity = self._budget.paper_equity_lamports
+        trade_cap = int(self._budget.max_trade_fraction * equity)
+        token_cap = int(self._budget.max_token_fraction * equity)
+        cap = trade_cap if trade_cap < token_cap else token_cap
+        minimum = int(self._risk._limits.min_trade_lamports)
+        size = intent.size_lamports if intent.size_lamports > minimum else minimum
+        size = min(size, cap)
+        if size < minimum:
+            self._journal_skip(intent, f"sizing cap {cap} below minimum {minimum}")
+            return None
+        if size == intent.size_lamports:
+            return intent
+        return Intent(
+            strategy_id=intent.strategy_id,
+            side=intent.side,
+            mint=intent.mint,
+            size_lamports=size,
+            reason=intent.reason,
+        )
+
+    def _journal_skip(self, intent: Intent, reason: str) -> None:
+        """Record a signal that did not become an entry. ``source`` is paper."""
+        self.skipped_signals += 1
+        self._skip_seq += 1
+        clean = " ".join(reason.split())[:240]
+        ts_utc = format_ts_utc(self._clock.now())
+        self._store.append(
+            ts_utc=ts_utc,
+            source="paper",
+            correlation_id="intent-router",
+            idempotency_key=(
+                f"signal-skip|{intent.strategy_id}|{intent.mint}|{self._skip_seq}|{ts_utc}"
+            ),
+            type="JournalNote",
+            payload={
+                "source": "paper",
+                "seat": _SNIPER,
+                "note_kind": "signal",
+                "text": (
+                    f"signal not entered {intent.strategy_id} {intent.side} "
+                    f"{intent.mint} {intent.size_lamports}: {clean}"
+                ),
+                "refs": [],
+            },
+        )
+        if self.skipped_signals == 1 or self.skipped_signals % _LOG_EVERY == 0:
+            log.info(
+                "paper signal not entered mint=%s reason=%s skips=%d",
+                intent.mint,
+                clean,
+                self.skipped_signals,
+            )
 
     async def _place(self, request: OrderRequest) -> Any:
         self._sync_autonomy()
@@ -363,9 +509,30 @@ class PaperSession:
         del ctx
         routed = 0
         for intent in self._drain():
-            await self._router.route(intent)
-            routed += 1
-        return {"routed": routed}
+            if await self._route(intent):
+                routed += 1
+        return {"routed": routed, "skipped": self.skipped_signals}
+
+    async def _route(self, intent: Intent) -> bool:
+        """Place one intent. A refusal is journaled and does not stop the next one."""
+        try:
+            result = await self._router.route(intent)
+        except OrderRejectedError as exc:
+            detail = exc.detail.strip()
+            reason = exc.reason if not detail else f"{exc.reason} {detail}"
+            self._journal_skip(intent, reason)
+            return False
+        if result.status != "placed":
+            self.skipped_signals += 1
+            if self.skipped_signals == 1 or self.skipped_signals % _LOG_EVERY == 0:
+                log.info(
+                    "paper signal not entered mint=%s reason=%s skips=%d",
+                    intent.mint,
+                    result.reason or result.status,
+                    self.skipped_signals,
+                )
+            return False
+        return True
 
     async def _exit_cycle(self, ctx: SeatContext) -> dict[str, Any]:
         del ctx
@@ -406,18 +573,17 @@ def serve_live_paper(
     from pumpgrok.supervisor.health import HealthServer  # noqa: PLC0415
 
     used_clock = clock if clock is not None else WallClock()
-    inbox: deque[Tick] = deque()
+    box = TickInbox()
     exit_settings = exits if exits is not None else ExitsSettings()
     root_dir = data_dir if data_dir is not None else PAPER_LEDGER_PATH.parent
     latch_dir = killswitch_dir if killswitch_dir is not None else DESK_DATA_DIR
 
-    async def _handler(event: Event) -> None:
-        tick = tick_from_event(event)
-        if tick is None:
-            return
-        if len(inbox) >= _TICK_INBOX_CAP:
-            inbox.popleft()
-        inbox.append(tick)
+    def _on_curve(observation: CurveObservation) -> None:
+        # Every curve tick reaches the strategy here. The bus coalesces
+        # priority-2 ticks, so the strategy does not wait on that delivery.
+        tick = tick_from_observation(observation)
+        if tick is not None:
+            box.push(tick)
 
     def _companion(root: LivePaperRoot) -> Any:
         session = PaperSession(
@@ -430,7 +596,7 @@ def serve_live_paper(
             exits=exit_settings,
             strategy_ids=strategy_ids,
             params=params,
-            inbox=inbox,
+            inbox=box.ticks,
             seed=seed,
         )
 
@@ -450,7 +616,11 @@ def serve_live_paper(
                 )
 
             def _status() -> str:
-                return f" observations={len(root.prices)} dropped={root.prices.dropped}"
+                return (
+                    f" observations={len(root.prices)} price_dropped={root.prices.dropped}"
+                    f" tick_dropped={session.dropped_ticks} inbox_dropped={box.dropped}"
+                    f" signals_skipped={session.skipped_signals}"
+                )
 
             try:
                 await run_guarded_ticks(
@@ -484,9 +654,9 @@ def serve_live_paper(
         pump_window_s=pump_window_s,
         session_factory=session_factory,
         api_key=api_key,
-        event_handler=_handler,
         killswitch_dir=latch_dir,
         companion=_companion,
+        on_curve=_on_curve,
         max_observations=(
             max_observations if max_observations is not None else feed_loop._MAX_OBSERVATIONS
         ),

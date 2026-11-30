@@ -85,10 +85,14 @@ class ObservationBridge:
         bus: EventBus,
         recorder: LiveRecorder,
         price: PriceObserver | None = None,
+        on_curve: Callable[[CurveObservation], None] | None = None,
     ) -> None:
         self.bus = bus
         self.recorder = recorder
         self.price = price
+        # Synchronous sink so a strategy sees every curve tick. The bus
+        # coalesces priority-2 curve ticks down to the latest one per mint.
+        self.on_curve = on_curve
 
     async def publish(self, observation: CurveObservation) -> None:
         observation.validate()
@@ -101,6 +105,8 @@ class ObservationBridge:
         self.recorder.record(observation)
         if self.price is not None:
             self.price.observe(observation)
+        if self.on_curve is not None:
+            self.on_curve(observation)
         await self.bus.publish(event)
 
     async def publish_market_event(
@@ -138,6 +144,7 @@ def build_observation_bridge(
     dlq: Dlq,
     recorder: LiveRecorder,
     price: PriceObserver | None = None,
+    on_curve: Callable[[CurveObservation], None] | None = None,
 ) -> ObservationBridge:
     """Build an :class:`ObservationBridge` over a new :class:`EventBus`.
 
@@ -147,4 +154,4 @@ def build_observation_bridge(
     from pumpgrok.events.bus import EventBus  # noqa: PLC0415
 
     bus = EventBus(clock=clock, handler=handler, dlq=dlq)
-    return ObservationBridge(bus=bus, recorder=recorder, price=price)
+    return ObservationBridge(bus=bus, recorder=recorder, price=price, on_curve=on_curve)

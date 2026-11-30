@@ -16,6 +16,7 @@ from pumpgrok.datafeed.readonly import (
     check_method,
     guarded_call,
 )
+from pumpgrok.datafeed.transport import FeedTransportError
 from pumpgrok.ledger.store import LedgerStore
 from pumpgrok.replay.clock import FixtureClock
 from pumpgrok.supervisor.live_paper import build_live_paper
@@ -311,3 +312,30 @@ async def test_every_rpc_frame_carries_the_complete_jsonrpc_envelope() -> None:
         assert frame["params"] == params
     ids = [frame["id"] for _, frame in transport.frames]
     assert len(set(ids)) == len(ids)
+
+
+async def test_feed_transport_error_keeps_its_safe_status() -> None:
+    class _Boom:
+        async def send(self, url: str, frame: dict[str, object]) -> object:
+            del url, frame
+            raise FeedTransportError("rpc http failed status=429")
+
+    boundary = ReadOnlyBoundary(endpoint="https://rpc.example.invalid", transport=_Boom())
+    with pytest.raises(RuntimeError, match="status=429") as raised:
+        await boundary.rpc("getAccountInfo", ["Account111"])
+    assert "example.invalid" not in str(raised.value)
+
+
+async def test_other_transport_errors_hide_the_url() -> None:
+    class _Boom:
+        async def send(self, url: str, frame: dict[str, object]) -> object:
+            del url, frame
+            raise RuntimeError("failed https://rpc.example.invalid/?api-key=secret")
+
+    boundary = ReadOnlyBoundary(endpoint="https://rpc.example.invalid", transport=_Boom())
+    with pytest.raises(RuntimeError, match="RuntimeError") as raised:
+        await boundary.rpc("getAccountInfo", ["Account111"])
+    text = str(raised.value)
+    assert "api-key" not in text
+    assert "secret" not in text
+    assert "example.invalid" not in text

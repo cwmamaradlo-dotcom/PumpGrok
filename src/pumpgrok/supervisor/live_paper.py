@@ -18,6 +18,7 @@ ATA rent (FEE-01): with ``rent_rpc`` the rent-exempt minimum is read from RPC on
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from pumpgrok.core.adapter import ExecutionMode
 from pumpgrok.core.ids import IdFactory
 from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.datafeed.bridge import ObservationBridge, build_observation_bridge
+from pumpgrok.datafeed.events import CurveObservation
 from pumpgrok.datafeed.marks import MarksLoop
 from pumpgrok.datafeed.mintbook import MintBook
 from pumpgrok.datafeed.price import LivePriceSource, ReservesCache
@@ -59,6 +61,8 @@ from pumpgrok.strategies.runtime import StrategyRuntime
 from pumpgrok.strategies.tape import Tape
 from pumpgrok.supervisor.intent_router import IntentRouter, Place
 from pumpgrok.tools import RESERVES_CACHE_CAPACITY, ensure_paper_genesis
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "LivePaperDesk",
@@ -199,9 +203,20 @@ async def _no_event_consumers(_event: Event) -> None:
     """The live-data root has no event consumers; curves reach it through the bridge."""
 
 
+# A full priority-1 lane used to raise here. The pump then skipped the frame,
+# which is how a healthy logs socket produced thousands of RuntimeError lines
+# and never reached an order. The bus has already refused the event. Count it.
+_DLQ_LOG_EVERY = 32
+_dlq_counts: dict[str, int] = {}
+
+
 def _dead_letter(event: Event) -> None:
-    """Refuse silently losing an event: a failed event stops the publish loudly."""
-    raise RuntimeError(f"live-data paper root has no dead-letter sink for {event.kind}")
+    """Count a bus drop. Do not raise: the curve tick is already with the strategy."""
+    kind = str(event.kind)
+    count = _dlq_counts.get(kind, 0) + 1
+    _dlq_counts[kind] = count
+    if count == 1 or count % _DLQ_LOG_EVERY == 0:
+        log.warning("live paper bus dropped %s count=%d", kind, count)
 
 
 class RentRpc(Protocol):
@@ -247,6 +262,7 @@ async def build_live_paper_root(
     rent_rpc: RentRpc | None = None,
     handler: Callable[[Event], Awaitable[None]] | None = None,
     killswitch_dir: Path | None = None,
+    on_curve: Callable[[CurveObservation], None] | None = None,
 ) -> LivePaperRoot:
     """Build the live-data paper root over a read-only ``endpoint`` and ``transport``.
 
@@ -288,6 +304,7 @@ async def build_live_paper_root(
             dlq=_dead_letter,
             recorder=LiveRecorder(data_dir / TICKS_DIR, clock=clock),
             price=prices,
+            on_curve=on_curve,
         )
         latch_dir = killswitch_dir if killswitch_dir is not None else data_dir
         risk = RiskEngine(

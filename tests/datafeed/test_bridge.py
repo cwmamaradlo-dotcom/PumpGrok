@@ -397,3 +397,24 @@ def test_build_observation_bridge_constructs_real_bus() -> None:
     )
     assert isinstance(bridge, ObservationBridge)
     assert bridge.recorder is recorder
+
+
+async def test_curve_sink_runs_before_a_failing_publish(tmp_path: Path) -> None:
+    """A strategy sink sees the tick even when the bus then refuses the publish."""
+    clock = FixtureClock(1_767_225_600.0)
+    observation = _observation(clock)
+    seen: list[str] = []
+
+    class _RaisingBus(EventBus):
+        async def publish(self, event: Event) -> None:
+            del event
+            raise RuntimeError("live-data paper root has no dead-letter sink for trade")
+
+    bridge = ObservationBridge(
+        bus=_RaisingBus(clock=clock, handler=_handle, dlq=lambda _event: None),
+        recorder=LiveRecorder(tmp_path, clock=clock),
+        on_curve=lambda item: seen.append(item.mint),
+    )
+    with pytest.raises(RuntimeError, match="dead-letter"):
+        await bridge.publish(observation)
+    assert seen == [observation.mint]
