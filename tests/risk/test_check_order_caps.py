@@ -315,6 +315,12 @@ def test_check_order_caps(tmp_path: Path, rule: str) -> None:
             assert decision.caps.get("max_trade_fraction") == decision.size_lamports
             assert evaluated[rule] == "pass"
             return
+        if rule == "data_stale":
+            # An unmarked position on another mint is a halt input, not a veto.
+            assert decision.passed is True
+            assert decision.reason == "pass"
+            assert evaluated[rule] == "pass"
+            return
         if rule == "max_token_fraction":
             assert decision.passed is True
             assert decision.capped is True

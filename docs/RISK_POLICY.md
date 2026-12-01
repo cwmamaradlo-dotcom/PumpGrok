@@ -95,6 +95,8 @@ Every check runs at decision time and again at `CONFIRMING`, immediately before 
 
 When a required safety check cannot obtain live data (RPC down, REST down, metadata unparsable, confusable symbol), the check reports `BLIND` and `RiskEngine` treats the token's verdict as `KILL` for the session (`agents/risk.md:33` clause 10; docs/design/paper-engine.md:675). The desk never trades on cached authority or holder data (clause 6). For an open position, after `blind_max_s = 300` without a price EXIT force-closes at the last good conservative mark with `PositionClosed reason=blind_flatten` and escalates (R25): missing data never leaves a position unprotected.
 
+A missing mark on one held mint does not veto an unrelated entry. `data_stale` names the mint on the ticket being checked. Portfolio MTM does not have to be fresh for every new ticket. After `blind_max_s` with no mark at all, the halt values that position at 0 (a total loss of its cost basis) and EXIT closes it in paper at 0 lamports with `PositionClosed reason=blind_flatten_no_mark` plus a journal note. `liquidity_floor_multiple` stays 10. No new time threshold is introduced.
+
 SAFE-4 (holder concentration) and SAFE-8 (deployer history) report BLIND as advisory while no paid RPC provider is recorded in .planning/STATE.md. The blind result and its reason are written into the safety verdict. Every other required check that reports BLIND still makes the token KILL for the session. Open positions keep the blind_flatten rule unchanged. The advisory exception ends when a provider is recorded.
 
 ## 3. Paper-first policy

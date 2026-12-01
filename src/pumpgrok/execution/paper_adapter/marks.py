@@ -41,6 +41,20 @@ class _ExitValue(NamedTuple):
     refund: int
 
 
+def _mark_source(curve: CurveSnapshot) -> str:
+    """Ledger label. The bonding-curve prefix keeps the historical ``curve`` name."""
+    return "curve" if curve.venue == "bonding_curve" else curve.venue
+
+
+def _opened_epoch(pos: PositionView) -> float | None:
+    if not pos.opened_ts_utc:
+        return None
+    try:
+        return parse_ts_utc(pos.opened_ts_utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _realized_lamports(valued: _ExitValue, pos: PositionView) -> int:
     """Realized P&L of a full exit: the cash it credits, less the full cost basis.
 
@@ -112,19 +126,26 @@ class _MarksMixin:
         pos = state.positions.get(mint)
         if pos is None or pos.token_units <= 0:
             return None
+        opened = _opened_epoch(pos)
         last_ts = self._last_price_ts.get(mint)
         if last_ts is None:
             last_ts = _ledger_mark_epoch(pos)
+        if last_ts is None:
+            last_ts = opened
         if last_ts is None:
             return None
         if self._clock.now() - last_ts <= float(self._limits.blind_max_s):
             return None
         valued = self._last_good_value(mint, pos)
+        reason: Literal["blind_flatten", "blind_flatten_no_mark"] = "blind_flatten"
         if valued is None:
-            return None
+            if opened is None or self._clock.now() - opened <= float(self._limits.blind_max_s):
+                return None
+            valued = _ExitValue(0, 0, 0, 0)
+            reason = "blind_flatten_no_mark"
         return await self._force_close(
             mint,
-            reason="blind_flatten",
+            reason=reason,
             valued=valued,
             source=source,
             correlation_id=correlation_id,
@@ -168,7 +189,7 @@ class _MarksMixin:
                     "mtm_lamports": mtm,
                     "venue_fee_lamports": venue,
                     "spot": str(spot(curve.s_lamports, curve.t_units)),
-                    "source": "curve",
+                    "source": _mark_source(curve),
                 }
             }
         )
@@ -344,7 +365,7 @@ class _MarksMixin:
                 "mtm_lamports": mtm,
                 "venue_fee_lamports": venue,
                 "spot": str(spot(curve.s_lamports, curve.t_units)),
-                "source": "curve",
+                "source": _mark_source(curve),
                 "ts_utc": format_ts_utc(curve.ts if curve.ts is not None else now),
             }
         return marks, values
@@ -382,7 +403,7 @@ class _MarksMixin:
                 "mtm_lamports": mtm,
                 "venue_fee_lamports": venue,
                 "spot": str(spot(curve.s_lamports, curve.t_units)),
-                "source": "curve",
+                "source": _mark_source(curve),
                 "ts_utc": format_ts_utc(recorded),
             }
             self._last_reserves[mint] = (curve.s_lamports, curve.t_units)
@@ -539,7 +560,9 @@ class _MarksMixin:
         self,
         mint: str,
         *,
-        reason: Literal["graduated", "blind_flatten", "kill_flatten", "rug_alert"],
+        reason: Literal[
+            "graduated", "blind_flatten", "blind_flatten_no_mark", "kill_flatten", "rug_alert"
+        ],
         valued: _ExitValue,
         source: str | None,
         correlation_id: str,

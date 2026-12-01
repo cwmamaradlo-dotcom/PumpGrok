@@ -33,7 +33,7 @@ from pumpgrok.core.errors import OrderRejectedError
 from pumpgrok.core.ids import IdFactory
 from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.datafeed import transport as datafeed_transport
-from pumpgrok.datafeed.curve_read import FRESH_CURVE_S, RpcCurveReader, accept_fresh
+from pumpgrok.datafeed.curve_read import FRESH_CURVE_S, JupiterMark, RpcCurveReader, accept_fresh
 from pumpgrok.datafeed.events import CurveObservation
 from pumpgrok.datafeed.price import LivePriceSource
 from pumpgrok.datafeed.transport import FeedGate
@@ -771,7 +771,9 @@ def serve_live_paper(
             risk=root.risk,
             curves=_LiveCurves(
                 root.prices,
-                fallback=RpcCurveReader(root.boundary, used_clock),
+                fallback=RpcCurveReader(
+                    root.boundary, used_clock, migration=JupiterMark(used_clock)
+                ),
                 clock=used_clock,
             ),
             budget=budget,

@@ -33,6 +33,9 @@ class CurveSnapshot(BaseModel):
     # None means the record has no separate real figure: fixture ``S`` is both the
     # virtual price reserve and the recorded liquidity. Live reads always set it.
     real_sol_lamports: int | None = Field(default=None, exclude=True)
+    # Which read produced this snapshot. Excluded so ledger dumps stay stable.
+    # bonding_curve, pumpswap, or jupiter.
+    venue: str = Field(default="bonding_curve", exclude=True)
 
 
 def liquidity_sol_lamports(curve: CurveSnapshot) -> int:

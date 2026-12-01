@@ -17,7 +17,7 @@ Literal[...] annotation sites (exactly nine):
   bot-04-sniper (execution/**) -> NARROW (pinned)
 - src/pumpgrok/execution/paper_adapter/buy.py one NARROW site
   bot-04-sniper (execution/**) -> NARROW (pinned)
-- src/pumpgrok/execution/paper_adapter/marks.py:63
+- src/pumpgrok/execution/paper_adapter/marks.py:77
   bot-04-sniper (execution/**) -> NARROW (pinned)
 - src/pumpgrok/tools/portfolio/ledger_read.py:30
   bot-09-journal (tools/portfolio/**) -> NARROW (pinned)
@@ -28,7 +28,7 @@ Non-annotation duplicates, both bot-02-risk, both pinned NARROW (this plan may
 only write ledger/events.py, so they stay narrow; widening them is a later
 plan's job and must update this pin):
 - src/pumpgrok/ledger/store.py:31 SOURCES frozenset (store refuses "live" rows)
-- src/pumpgrok/risk/engine/steps.py:287 membership-tuple fallback to "paper"
+- src/pumpgrok/risk/engine/steps.py:307 membership-tuple fallback to "paper"
 
 Scope is src/ only: test files assert vocabulary strings as expectations and
 must not count as sites. Changing any site's literal set, or adding/removing a
@@ -52,14 +52,14 @@ EXPECTED_LITERAL_SITES: dict[str, list[tuple[int, tuple[str, ...]]]] = {
     "pumpgrok/execution/paper_factory.py": [(129, NARROW), (170, NARROW)],
     "pumpgrok/execution/paper_adapter/adapter.py": [(60, NARROW)],
     "pumpgrok/execution/paper_adapter/buy.py": [(98, NARROW)],
-    "pumpgrok/execution/paper_adapter/marks.py": [(63, NARROW)],
+    "pumpgrok/execution/paper_adapter/marks.py": [(77, NARROW)],
     "pumpgrok/tools/portfolio/ledger_read.py": [(30, NARROW)],
     "pumpgrok/tools/portfolio/ledger_write.py": [(38, NARROW)],
 }
 
 EXPECTED_BARE_SITES: dict[str, list[tuple[int, tuple[str, ...]]]] = {
     "pumpgrok/ledger/store.py": [(31, NARROW)],
-    "pumpgrok/risk/engine/steps.py": [(287, NARROW)],
+    "pumpgrok/risk/engine/steps.py": [(307, NARROW)],
 }
 
 
