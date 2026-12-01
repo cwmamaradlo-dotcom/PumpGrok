@@ -601,7 +601,7 @@ SCENARIOS: dict[str, tuple[Scenario, str, bool, list[dict[str, str]]]] = {
         False,
         _expected_rows("daily_loss_halt"),
     ),
-    "data_stale": (_s_data_stale, "data_stale", False, _expected_rows("data_stale")),
+    "data_stale": (_s_data_stale, "pass", True, _pass_rows()),
     "size_too_small": (
         _s_size_too_small,
         "size_too_small",

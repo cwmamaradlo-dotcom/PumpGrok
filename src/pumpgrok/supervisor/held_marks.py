@@ -10,6 +10,7 @@ has nothing to measure.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -18,6 +19,20 @@ from pumpgrok.execution.paper_adapter.models import CurveSnapshot
 from pumpgrok.replay.clock import Clock, format_ts_utc, parse_ts_utc
 
 HoldFn = Callable[[str], None]
+
+
+def _close_reason(row: object) -> str:
+    if not isinstance(row, dict):
+        return ""
+    raw = row.get("payload_json")
+    if not isinstance(raw, str):
+        return ""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return ""
+    reason = payload.get("reason") if isinstance(payload, dict) else ""
+    return reason if isinstance(reason, str) else ""
 
 
 class HeldMarks:
@@ -98,7 +113,9 @@ class HeldMarks:
             self._since[mint] = self._clock.now()
             self._note(mint)
         self.state[mint] = "blind"
-        await self._adapter.check_blind(mint)
+        closed = await self._adapter.check_blind(mint)
+        if _close_reason(closed) == "blind_flatten_no_mark":
+            self._note_zero(mint)
 
     def _note(self, mint: str) -> None:
         started = format_ts_utc(self._since[mint])
@@ -118,8 +135,32 @@ class HeldMarks:
                 "note_kind": "note",
                 "text": (
                     f"position {mint} has no fresh price; state=blind; "
-                    f"exit rules have no quote; blind_flatten at last good after {limit}s; "
-                    f"max_hold still needs a quote"
+                    f"unrelated entries are not blocked; "
+                    f"halt values it at 0 after {limit}s with no mark; "
+                    f"blind_flatten_no_mark closes it at 0 lamports"
+                )[:500],
+                "refs": [],
+            },
+        )
+
+    def _note_zero(self, mint: str) -> None:
+        ts_utc = format_ts_utc(self._clock.now())
+        key = f"blind-zero|{mint}|{ts_utc}"
+        if self._store.by_key(key) is not None:
+            return
+        self._store.append(
+            ts_utc=ts_utc,
+            source="paper",
+            correlation_id="desk",
+            idempotency_key=key,
+            type="JournalNote",
+            payload={
+                "source": "paper",
+                "seat": "bot-06-exit",
+                "note_kind": "note",
+                "text": (
+                    f"position {mint} closed blind_flatten_no_mark at 0 lamports; "
+                    f"cost basis is a total loss; no mark was ever recorded"
                 )[:500],
                 "refs": [],
             },

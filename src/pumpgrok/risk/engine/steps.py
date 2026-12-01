@@ -167,7 +167,27 @@ class _EngineSteps:
             # before the rollover that records it, so the two compare like with like.
             realized_equity = int(state.day_start_equity_lamports)
             return realized_equity + int(state.counters.realized_today_lamports)
-        return int(equity_lamports(state))
+        return self._equity_with_blind_zero(state)
+
+    def _equity_with_blind_zero(self, state: LedgerState) -> int:
+        """Unmarked positions older than ``blind_max_s`` count as a total loss.
+
+        A fresh fill still counts at cost until that existing window passes.
+        This is the halt input. It does not veto other tickets.
+        """
+        equity = int(equity_lamports(state))
+        now = self._clock.now()
+        limit = float(self._limits.blind_max_s)
+        for pos in state.positions.values():
+            if pos.token_units <= 0 or pos.last_mtm_ts_utc or not pos.opened_ts_utc:
+                continue
+            try:
+                opened = parse_ts_utc(pos.opened_ts_utc)
+            except (ValueError, OverflowError, OSError):
+                continue
+            if now - opened > limit:
+                equity -= int(pos.cost_basis_lamports)
+        return equity
 
     def _cleared_today(self, today: str) -> bool:
         """A human clear today suppresses re-detection for the rest of the day.
@@ -521,21 +541,25 @@ class _EngineSteps:
 
     def _step_data_stale(self, ctx: _StepCtx) -> None:
         ctx.mark("data_stale")
+        if not ctx.is_buy:
+            return
+        # The order mint only. Another position with no mark is a halt input,
+        # valued at zero after blind_max_s, and does not veto this ticket.
+        mint = ctx.order.mint
+        pos = ctx.state.positions.get(mint)
+        if pos is None or pos.token_units <= 0:
+            return
         now = self._clock.now()
         limit = float(self._limits.mtm_interval_s)
-        # Every held mint must carry a mark younger than the limit: a silent mint makes the
-        # whole balance stale, however fresh the other mints are.
-        for mint, pos in ctx.state.positions.items():
-            if pos.token_units <= 0:
-                continue
-            if not pos.last_mtm_ts_utc:
-                raise _Fail("data_stale", self._stale_detail(ctx, mint, "missing", limit))
-            age = now - parse_ts_utc(pos.last_mtm_ts_utc)
-            if age > limit:
-                raise _Fail("data_stale", self._stale_detail(ctx, mint, f"{age:.1f}s", limit))
+        if not pos.last_mtm_ts_utc:
+            raise _Fail("data_stale", self._stale_detail(ctx, "missing", limit))
+        age = now - parse_ts_utc(pos.last_mtm_ts_utc)
+        if age > limit:
+            raise _Fail("data_stale", self._stale_detail(ctx, f"{age:.1f}s", limit))
 
-    def _stale_detail(self, ctx: _StepCtx, mint: str, age: str, limit: float) -> str:
-        """OrderRejected text: mark age, the staleness window, and the floor inputs."""
+    def _stale_detail(self, ctx: _StepCtx, age: str, limit: float) -> str:
+        """OrderRejected text for the mint this ticket is checking."""
+        mint = ctx.order.mint
         size = int(ctx.final_size or 0)
         floor = int(self._budget.liquidity_floor_multiple) * size
         reserves = self._get_reserves(mint) if self._get_reserves else None

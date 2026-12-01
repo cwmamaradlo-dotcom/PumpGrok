@@ -16,6 +16,7 @@ import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
@@ -601,7 +602,26 @@ def test_drawdown_halt_appends_and_rejects(tmp_path: Path) -> None:
         store.close()
 
 
-def test_data_stale_rejects_with_open_position(tmp_path: Path) -> None:
+def test_stale_detail_names_the_order_mint(tmp_path: Path) -> None:
+    clock = FixtureClock(start=START)
+    store = _store(tmp_path)
+    try:
+        engine = _engine(store, clock)
+        order = _buy(clock, IdFactory(clock, random.Random(11)), mint=MINT_A)
+        detail = engine._stale_detail(
+            SimpleNamespace(order=order, final_size=10_000_000), "missing", 60
+        )
+        assert f"mint={MINT_A}" in detail
+        assert MINT_B not in detail
+        assert "age=missing" in detail
+        assert "threshold=60" in detail
+        assert "S0=" in detail
+        assert "floor=" in detail
+    finally:
+        store.close()
+
+
+def test_unmarked_other_position_does_not_veto_a_new_ticket(tmp_path: Path) -> None:
     clock = FixtureClock(start=START)
     store = _store(tmp_path)
     ids = IdFactory(clock, random.Random(11))
@@ -614,11 +634,8 @@ def test_data_stale_rejects_with_open_position(tmp_path: Path) -> None:
         )
         engine = _engine(store, clock)
         decision = engine.check(_buy(clock, ids), seat="bot-04-sniper")
-        _assert_first_failure(decision, "data_stale")
-        clock.advance_to(START + 10.0)
-        _append(store, clock, "MarkToMarket", _mtm_payload({MINT_B: 1_000_000}))
-        fresh = engine.check(_buy(clock, ids), seat="bot-04-sniper")
-        assert fresh.passed is True
+        assert decision.passed is True
+        assert decision.reason == "pass"
     finally:
         store.close()
 

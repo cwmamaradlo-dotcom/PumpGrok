@@ -99,7 +99,7 @@ def _desk(
     *,
     strategy: object,
     fallback: _Fallback | None = None,
-) -> tuple[PaperSession, FixtureClock, LedgerStore, list[str]]:
+) -> tuple[PaperSession, FixtureClock, LedgerStore, list[str], LivePriceSource]:
     clock = FixtureClock(_START)
     health = SourceSupervisor(clock, make_rng(1), path=tmp_path / "cursor.sqlite")
     health.note_frame()
@@ -168,7 +168,7 @@ def _desk(
         seed=5,
         hold_mint=pinned.append,
     )
-    return session, clock, store, pinned
+    return session, clock, store, pinned, prices
 
 
 def _fold(store: LedgerStore) -> object:
@@ -180,7 +180,7 @@ def _fold(store: LedgerStore) -> object:
 
 async def test_held_position_is_marked_from_the_curve_fallback(tmp_path: Path) -> None:
     fallback = _Fallback(FixtureClock(0.0))
-    session, clock, store, pinned = _desk(tmp_path, strategy=_OneBuy(), fallback=fallback)
+    session, clock, store, pinned, _prices = _desk(tmp_path, strategy=_OneBuy(), fallback=fallback)
     fallback.clock = clock
     session.push(Tick(ts=clock.now(), mint=_MINT, price_lamports=10_000))
     await session.tick()
@@ -208,7 +208,7 @@ async def test_held_position_is_marked_from_the_curve_fallback(tmp_path: Path) -
 
 async def test_stale_price_fails_closed_then_flattens_at_the_existing_limit(tmp_path: Path) -> None:
     fallback = _Fallback(FixtureClock(0.0))
-    session, clock, store, _pinned = _desk(tmp_path, strategy=_OneBuy(), fallback=fallback)
+    session, clock, store, _pinned, _prices = _desk(tmp_path, strategy=_OneBuy(), fallback=fallback)
     fallback.clock = clock
     session.push(Tick(ts=clock.now(), mint=_MINT, price_lamports=10_000))
     await session.tick()
@@ -233,24 +233,63 @@ async def test_stale_price_fails_closed_then_flattens_at_the_existing_limit(tmp_
     store.close()
 
 
-async def test_data_stale_detail_names_age_threshold_and_floor(tmp_path: Path) -> None:
-    session, clock, store, _pinned = _desk(tmp_path, strategy=_EachMint())
+async def test_blind_held_position_does_not_block_another_mint(tmp_path: Path) -> None:
+    session, clock, store, _pinned, prices = _desk(tmp_path, strategy=_EachMint())
     session.push(Tick(ts=clock.now(), mint=_MINT, price_lamports=10_000))
     await session.tick()
     clock.advance_to(clock.now() + 21.0)
+    prices.observe(
+        CurveObservation(
+            mint=_OTHER,
+            ts_utc=format_ts_utc(clock.now()),
+            s_lamports=_VIRTUAL,
+            t_units=_TOKENS,
+            complete=False,
+            source="rpc",
+            real_sol_lamports=_REAL,
+        )
+    )
     session.push(Tick(ts=clock.now(), mint=_OTHER, price_lamports=10_000))
     await session.tick()
 
-    rejected = [dict(row) for row in store.read(types=["OrderRejected"], limit=None)]
-    assert rejected
-    payload = rejected[-1]["payload"]
+    rows = [dict(row) for row in store.read(limit=None)]
+    rejected = [row for row in rows if row["type"] == "OrderRejected"]
+    assert not any(
+        isinstance(row["payload"], dict) and row["payload"].get("reason") == "data_stale"
+        for row in rejected
+    )
+    fills = [
+        row
+        for row in rows
+        if row["type"] == "FillRecorded" and row["payload"].get("mint") == _OTHER
+    ]
+    assert fills
+    assert session.price_state[_MINT] == "blind"
+    store.close()
+
+
+async def test_never_marked_position_closes_at_zero_after_blind_max(tmp_path: Path) -> None:
+    session, clock, store, _pinned, _prices = _desk(tmp_path, strategy=_OneBuy())
+    session.push(Tick(ts=clock.now(), mint=_MINT, price_lamports=10_000))
+    await session.tick()
+    # Restart drops the in-memory last-good. The ledger still has no mark.
+    session._adapter._last_price_ts.clear()
+    session._adapter._last_reserves.clear()
+    clock.advance_to(clock.now() + 301.0)
+    await session.tick()
+
+    rows = [dict(row) for row in store.read(limit=None)]
+    closed = [row for row in rows if row["type"] == "PositionClosed"]
+    assert closed
+    payload = closed[-1]["payload"]
     assert isinstance(payload, dict)
-    assert payload["reason"] == "data_stale"
-    detail = str(payload["detail"])
-    assert f"mint={_MINT}" in detail
-    assert "age=missing" in detail
-    assert "threshold=60" in detail
-    assert f"S0={_REAL}" in detail
-    assert "floor=" in detail
-    assert "risk refused" not in detail
+    assert payload["reason"] == "blind_flatten_no_mark"
+    assert payload["proceeds_lamports"] == 0
+    assert int(payload["realized_pnl_lamports"]) < 0
+    notes = [
+        row
+        for row in rows
+        if row["type"] == "JournalNote" and "blind_flatten_no_mark" in str(row["payload"])
+    ]
+    assert notes
     store.close()

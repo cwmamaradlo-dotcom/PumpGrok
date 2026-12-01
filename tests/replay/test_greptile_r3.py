@@ -132,10 +132,11 @@ def test_two_mints_moving_opposite_are_marked_once_per_instant(tmp_path: Path) -
     [(False, "data_stale"), (True, "filled")],
     ids=["silent_mint_is_stale", "fresh_tick_is_not_stale"],
 )
-def test_a_silent_held_mint_makes_the_balance_stale(
+def test_a_silent_held_mint_does_not_veto_another_entry(
     tmp_path: Path, fresh_b: bool, expected: str
 ) -> None:
-    """Finding 3: a held mint whose last tick is past the staleness limit refuses buys."""
+    """A quiet held mint is a halt input. It does not refuse an unrelated buy."""
+    del expected
     events = [*(e for e in _smoke_events() if e["ts_utc"] != _iso(30.0))]
     if fresh_b:
         events.append(_tick(99.0, MINT_B, 9_900_000_000))  # B still ticking, 1 s old
@@ -145,13 +146,10 @@ def test_a_silent_held_mint_makes_the_balance_stale(
     ledger = tmp_path / "l.sqlite"
     result = run_once_replay(dataset, FilterSettings(), seed=SEED, ledger_path=ledger)
     rows = _rows(ledger)
-    if expected == "filled":
-        assert _buys(result, MINT_C) == ["filled"]
-    else:
-        reasons = [
-            r["payload"]["reason"]
-            for r in rows
-            if r["type"] == "OrderRejected" and MINT_C in str(r["payload"]["detail"])
-        ]
-        assert reasons == ["data_stale"]
-        assert _buys(result, MINT_C) == ["rejected"]
+    reasons = [
+        r["payload"]["reason"]
+        for r in rows
+        if r["type"] == "OrderRejected" and MINT_C in str(r["payload"]["detail"])
+    ]
+    assert "data_stale" not in reasons
+    assert _buys(result, MINT_C) == ["filled"]
