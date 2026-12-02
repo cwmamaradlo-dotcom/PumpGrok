@@ -49,7 +49,11 @@ from pumpgrok.execution.paper_adapter import PaperAdapter
 from pumpgrok.execution.paper_factory import build_paper_adapter
 from pumpgrok.ledger.store import LedgerStore
 from pumpgrok.replay.clock import Clock, FixtureClock, WallClock
-from pumpgrok.replay.live_recorder import LiveRecorder
+from pumpgrok.replay.live_recorder import (
+    DEFAULT_FEED_KEEP_SEGMENTS,
+    DEFAULT_FEED_SEGMENT_BYTES,
+    LiveRecorder,
+)
 from pumpgrok.replay.rng import make_rng
 from pumpgrok.risk.engine import RiskEngine
 from pumpgrok.risk.entry_checks import EntryChecks
@@ -263,6 +267,8 @@ async def build_live_paper_root(
     handler: Callable[[Event], Awaitable[None]] | None = None,
     killswitch_dir: Path | None = None,
     on_curve: Callable[[CurveObservation], None] | None = None,
+    feed_segment_bytes: int | None = None,
+    feed_keep_segments: int | None = None,
 ) -> LivePaperRoot:
     """Build the live-data paper root over a read-only ``endpoint`` and ``transport``.
 
@@ -302,7 +308,16 @@ async def build_live_paper_root(
             clock=clock,
             handler=handler if handler is not None else _no_event_consumers,
             dlq=_dead_letter,
-            recorder=LiveRecorder(data_dir / TICKS_DIR, clock=clock),
+            recorder=LiveRecorder(
+                data_dir / TICKS_DIR,
+                clock=clock,
+                segment_bytes=(
+                    DEFAULT_FEED_SEGMENT_BYTES if feed_segment_bytes is None else feed_segment_bytes
+                ),
+                keep_segments=(
+                    DEFAULT_FEED_KEEP_SEGMENTS if feed_keep_segments is None else feed_keep_segments
+                ),
+            ),
             price=prices,
             on_curve=on_curve,
         )

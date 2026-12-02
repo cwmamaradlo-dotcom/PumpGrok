@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import random
 import stat
@@ -507,3 +508,53 @@ def test_record_frame_refuses_a_malformed_frame_without_writing(tmp_path: Path) 
     with pytest.raises(ValueError):
         recorder.record_frame({"stream": " ", "payload": {}})
     assert not (tmp_path / FEED_NAME).exists()
+
+
+def test_startup_repairs_a_torn_tail_without_reading_the_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / FEED_NAME
+    line = b'{"payload":{},"stream":"pumpportal","ts":1}\n'
+    path.write_bytes(line * 40_000 + b'{"torn"')
+    seen = {"bytes": 0, "limit": 0}
+    real = recorder_module._read_tail
+
+    def wrapped(target: Path, limit: int) -> tuple[int, bytes]:
+        seen["limit"] = limit
+        origin, data = real(target, limit)
+        seen["bytes"] = len(data)
+        return origin, data
+
+    monkeypatch.setattr(recorder_module, "_read_tail", wrapped)
+    dropped = recorder_module._recover_torn_tail(path)
+    assert seen["limit"] == recorder_module._TAIL_SCAN
+    assert seen["bytes"] <= recorder_module._TAIL_SCAN
+    assert dropped == len(b'{"torn"')
+    assert path.read_bytes().endswith(line)
+    assert path.stat().st_size > recorder_module._TAIL_SCAN
+
+
+def test_feed_rotates_by_size_and_readers_see_every_segment(tmp_path: Path) -> None:
+    clock = FixtureClock(1_767_225_600.0)
+    recorder = LiveRecorder(tmp_path, clock=clock, segment_bytes=180, keep_segments=1)
+    for index in range(6):
+        clock.advance_to(clock.now() + 1)
+        recorder.record_frame({"stream": "pumpportal", "payload": {"n": index}})
+    archives = sorted(tmp_path.glob("feed.jsonl.*.gz"))
+    assert len(archives) == 1
+    lines = [line for line in recorder_module.iter_feed_lines(tmp_path) if line]
+    payloads = [json.loads(line)["payload"]["n"] for line in lines]
+    assert payloads[0] < payloads[-1]
+    assert (tmp_path / FEED_NAME).stat().st_size <= 180
+
+
+def test_oversized_feed_is_pruned_to_the_tail_on_startup(tmp_path: Path) -> None:
+    clock = FixtureClock(1_767_225_600.0)
+    path = tmp_path / FEED_NAME
+    line = b'{"payload":{"n":1},"stream":"pumpportal","ts":1}\n'
+    path.write_bytes(line * 50)
+    (tmp_path / "events.jsonl").write_bytes(b"")
+    LiveRecorder(tmp_path, clock=clock, segment_bytes=len(line) * 4, keep_segments=1)
+    assert path.stat().st_size <= len(line) * 4
+    assert path.stat().st_size < len(line) * 50
+    assert not list(tmp_path.glob("feed.jsonl.*.gz"))

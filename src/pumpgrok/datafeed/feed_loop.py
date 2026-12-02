@@ -237,6 +237,28 @@ def _journal_feed_halt(store: Any, clock: Clock, reason: str) -> None:
     )
 
 
+def _journal_feed_note(store: Any, clock: Clock, text: str) -> None:
+    """One source=paper note. A ledger error must not take the socket down."""
+    ts_utc = format_ts_utc(clock.now())
+    try:
+        store.append(
+            ts_utc=ts_utc,
+            source="paper",
+            correlation_id="desk",
+            idempotency_key=f"feed-note|{ts_utc}|{text[:40]}",
+            type="JournalNote",
+            payload={
+                "source": "paper",
+                "seat": "desk",
+                "note_kind": "note",
+                "text": text[:500],
+                "refs": [],
+            },
+        )
+    except Exception:
+        log.warning("feed journal note failed")
+
+
 def note_frame_skip(stream: str, exc: BaseException) -> None:
     """Record one skipped frame. The message and a short traceback are rate-limited."""
     _SKIP_LOG.note(stream, exc)
@@ -688,6 +710,8 @@ async def _serve(
     auth_fail_limit: int = 3,
     feed_gate: Any | None = None,
     hold_mint: MintHold | None = None,
+    feed_segment_bytes: int | None = None,
+    feed_keep_segments: int | None = None,
 ) -> int:
     """Serve the live-data paper desk: subscribe on the sockets, then pump them.
 
@@ -739,7 +763,12 @@ async def _serve(
         handler=cast("Callable[[Event], Awaitable[None]] | None", event_handler),
         killswitch_dir=killswitch_dir,
         on_curve=on_curve,
+        feed_segment_bytes=feed_segment_bytes,
+        feed_keep_segments=feed_keep_segments,
     )
+    portal = getattr(routed, "_portal", None)
+    if portal is not None and hasattr(portal, "_note"):
+        portal._note = lambda text: _journal_feed_note(root.store, clock, text)
     try:
         pinned = PinnedClock(clock)
         watch = WatchSet(max_watched_mints=WATCH_CAPACITY)
@@ -835,6 +864,8 @@ def serve_once(
     auth_fail_limit: int = 3,
     feed_gate: Any | None = None,
     hold_mint: MintHold | None = None,
+    feed_segment_bytes: int | None = None,
+    feed_keep_segments: int | None = None,
 ) -> int:
     """Build the live-data paper root, subscribe on the sockets and pump live frames.
 
@@ -867,5 +898,7 @@ def serve_once(
             auth_fail_limit=auth_fail_limit,
             feed_gate=feed_gate,
             hold_mint=hold_mint,
+            feed_segment_bytes=feed_segment_bytes,
+            feed_keep_segments=feed_keep_segments,
         )
     )

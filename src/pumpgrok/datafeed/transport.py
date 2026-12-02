@@ -283,6 +283,8 @@ _DEFAULT_OUTAGE_S = 600.0
 _DEFAULT_AUTH_FAILS = 3
 _SUBSCRIPTION_METHODS = frozenset({"subscribeNewToken", "subscribeMigration", "logsSubscribe"})
 _AUTH_STATUSES = frozenset({401, 403})
+_PORTAL_FORBIDDEN_BASE_S = 30.0
+_PORTAL_FORBIDDEN_CAP_S = 600.0
 
 
 class FeedHalted(RuntimeError):
@@ -303,6 +305,27 @@ def _reconnect_delay_s(attempt: int, jitter_unit: float) -> float:
     if base + extra > _RECONNECT_CAP_S:
         return _RECONNECT_CAP_S
     return base + extra
+
+
+def _portal_forbidden_delay_s(attempt: int, jitter_unit: float) -> float:
+    """PumpPortal 403 backoff: 30s, 60s, 120s, ... capped at 10 minutes.
+
+    ``jitter_unit`` in ``[0, 1)`` adds at most ten percent, still under the cap.
+    """
+    base = _PORTAL_FORBIDDEN_BASE_S
+    for _ in range(max(attempt - 1, 0)):
+        base *= 2.0
+        if base >= _PORTAL_FORBIDDEN_CAP_S:
+            return _PORTAL_FORBIDDEN_CAP_S
+    extra = 0.0
+    if isinstance(jitter_unit, (int, float)) and not isinstance(jitter_unit, bool):
+        unit = float(jitter_unit)
+        if 0.0 <= unit < 1.0 and base < _PORTAL_FORBIDDEN_CAP_S:
+            extra = base * 0.1 * unit
+    total = base + extra
+    if total > _PORTAL_FORBIDDEN_CAP_S:
+        return _PORTAL_FORBIDDEN_CAP_S
+    return total
 
 
 def _status_in(exc: BaseException) -> int | None:
@@ -367,6 +390,7 @@ class WebsocketSession:
         outage_s: float = _DEFAULT_OUTAGE_S,
         auth_fail_limit: int = _DEFAULT_AUTH_FAILS,
         rng: Any | None = None,
+        note: Callable[[str], None] | None = None,
     ) -> None:
         _validate_endpoint(url)
         self._url = url
@@ -400,6 +424,11 @@ class WebsocketSession:
         self.reconnects = 0
         self.auth_failures = 0
         self.silence_trips = 0
+        self._note = note
+        self._portal_forbidden = 0
+        self._transient_down = False
+        self._last_transient = False
+        self._portal_transient = name == "pumpportal"
 
     def _mono(self) -> float:
         mono = getattr(self._clock, "monotonic", None)
@@ -417,6 +446,8 @@ class WebsocketSession:
         entries are not paused. After that, a dropped socket or a silence
         longer than ``silence_s`` pauses them.
         """
+        if self._transient_down and not self._connected:
+            return "disconnected"
         if not self._ever_connected:
             return None
         if not self._connected:
@@ -538,6 +569,11 @@ class WebsocketSession:
         halted = self._note_drop(exc)
         if halted is not None:
             return halted
+        if self._last_transient:
+            await self._clock.sleep(
+                _portal_forbidden_delay_s(self._portal_forbidden, self._jitter())
+            )
+            return None
         await self._clock.sleep(_reconnect_delay_s(self.disconnects, self._jitter()))
         since = self._outage_since
         if since is not None and self._mono() - since >= self._outage_s:
@@ -573,6 +609,10 @@ class WebsocketSession:
             self.reconnects += 1
             self.auth_failures = 0
             self._outage_since = None
+            if self._portal_forbidden:
+                self._emit_note("pumpportal websocket recovered")
+                self._portal_forbidden = 0
+            self._transient_down = False
             log.info(
                 "websocket reconnected name=%s count=%d",
                 self._name,
@@ -580,13 +620,36 @@ class WebsocketSession:
             )
         self._ready.set()
 
+    def _emit_note(self, text: str) -> None:
+        note = self._note
+        if note is None:
+            return
+        try:
+            note(text)
+        except Exception:
+            log.warning("feed note failed")
+
     def _note_drop(self, exc: BaseException) -> FeedHalted | None:
         self.disconnects += 1
         self._connected = False
+        self._last_transient = False
         now = self._mono()
         if self._outage_since is None:
             self._outage_since = now
         status = _status_in(exc)
+        if status == 403 and self._portal_transient:
+            self._portal_forbidden += 1
+            self._transient_down = True
+            self._last_transient = True
+            delay = _portal_forbidden_delay_s(self._portal_forbidden, 0.0)
+            log.warning(
+                "pumpportal websocket 403 attempt=%d delay_s=%.0f",
+                self._portal_forbidden,
+                delay,
+            )
+            if self._portal_forbidden == 1:
+                self._emit_note("pumpportal websocket 403; retrying")
+            return None
         if status in _AUTH_STATUSES:
             self.auth_failures += 1
             log.warning(

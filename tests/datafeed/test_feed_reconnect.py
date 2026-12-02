@@ -17,6 +17,7 @@ from pumpgrok.datafeed.transport import (
     FeedHalted,
     FeedTransportError,
     WebsocketSession,
+    _portal_forbidden_delay_s,
     _reconnect_delay_s,
     _status_in,
 )
@@ -192,6 +193,94 @@ class _Denied:
 def _deny(url: str, **kwargs: object) -> _Denied:
     del url, kwargs
     return _Denied()
+
+
+class _Forbidden:
+    async def __aenter__(self) -> object:
+        err = Exception("handshake rejected")
+        err.response = SimpleNamespace(status_code=403)  # type: ignore[attr-defined]
+        raise err
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+
+class _Portal403ThenUp:
+    def __init__(self, fails: int) -> None:
+        self.fails = fails
+        self.calls = 0
+        self.socket = _Socket()
+
+    def __call__(self, url: str, **kwargs: object) -> object:
+        del url, kwargs
+        self.calls += 1
+        if self.calls <= self.fails:
+            return _Forbidden()
+        return _Connect(self.socket)
+
+
+async def test_pumpportal_403_retries_without_halting() -> None:
+    clock = _Instant()
+    notes: list[str] = []
+    opener = _Portal403ThenUp(4)
+    session = WebsocketSession(
+        _URL,
+        clock=clock,  # type: ignore[arg-type]
+        connect_fn=opener,
+        reconnect=True,
+        name="pumpportal",
+        rng=_Zero(),
+        silence_s=60.0,
+        outage_s=1.0,
+        auth_fail_limit=3,
+        note=notes.append,
+    )
+    try:
+        await session.send(
+            {"method": "subscribeNewToken"},
+            is_response=lambda payload: "message" in payload,
+        )
+        assert session.auth_failures == 0
+        # 30+60+120+240 of 403 backoff, plus one 1s silence poll once the socket is up.
+        assert clock.t == 30.0 + 60.0 + 120.0 + 240.0 + 1.0
+        assert notes == [
+            "pumpportal websocket 403; retrying",
+            "pumpportal websocket recovered",
+        ]
+        assert session.block_reason() is None
+    finally:
+        await session.aclose()
+
+
+def test_portal_forbidden_backoff_caps_at_ten_minutes() -> None:
+    assert _portal_forbidden_delay_s(1, 0.0) == 30.0
+    assert _portal_forbidden_delay_s(2, 0.0) == 60.0
+    assert _portal_forbidden_delay_s(3, 0.0) == 120.0
+    assert _portal_forbidden_delay_s(8, 0.0) == 600.0
+
+
+async def test_logs_403_still_halts(caplog: pytest.LogCaptureFixture) -> None:
+    clock = _Instant()
+    session = WebsocketSession(
+        _URL,
+        clock=clock,  # type: ignore[arg-type]
+        connect_fn=lambda url, **kwargs: _Forbidden(),
+        reconnect=True,
+        name="logs",
+        rng=_Zero(),
+        silence_s=60.0,
+        outage_s=10_000.0,
+        auth_fail_limit=3,
+    )
+    try:
+        with caplog.at_level("WARNING"), pytest.raises(FeedHalted, match="status=403"):
+            await session.send(
+                {"method": "logsSubscribe"},
+                is_response=lambda payload: "result" in payload,
+            )
+        assert session.auth_failures == 3
+    finally:
+        await session.aclose()
 
 
 async def test_repeated_auth_failures_halt(caplog: pytest.LogCaptureFixture) -> None:

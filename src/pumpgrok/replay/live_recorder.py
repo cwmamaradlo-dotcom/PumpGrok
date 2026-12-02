@@ -1,11 +1,14 @@
 """Durably record curve observations in the existing replay dataset format."""
 
+import gzip
 import hashlib
 import json
 import logging
 import os
 import re
 import tempfile
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
 
@@ -35,6 +38,11 @@ TRANSACTION_STREAM = "transaction"
 CONFIG_STREAM = "config"
 # The only data files a live dataset may hold. Any other *.jsonl is refused at seal time.
 _DATA_FILES = (EVENTS_NAME, GAPS_NAME, FEED_NAME)
+# Torn-tail repair and the last-frame day check read at most this many trailing bytes.
+_TAIL_SCAN = 1 << 20
+# Active feed.jsonl rotates at this size. Older segments are gzipped, then pruned.
+DEFAULT_FEED_SEGMENT_BYTES = 512 * 1024 * 1024
+DEFAULT_FEED_KEEP_SEGMENTS = 3
 
 log = logging.getLogger(__name__)
 
@@ -130,12 +138,24 @@ def _append_record(path: Path, data: bytes) -> None:
     _sync_directory(path.parent)
 
 
+def _hash_file(path: Path) -> str:
+    """sha256 of a file, one chunk at a time. The digest matches reading it whole."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(_TAIL_SCAN)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _digest_data_files(dataset_dir: Path) -> dict[str, str]:
     """Digest every permitted data file. Any other *.jsonl is refused, never omitted."""
     if any(path.name not in _DATA_FILES for path in dataset_dir.glob("*.jsonl")):
         raise ValueError("dataset contains an unlisted JSONL file")
     return {
-        name: hashlib.sha256((dataset_dir / name).read_bytes()).hexdigest()
+        name: _hash_file(dataset_dir / name)
         for name in _DATA_FILES
         if (dataset_dir / name).exists()
     }
@@ -164,36 +184,123 @@ def _is_record(line: bytes) -> bool:
     return isinstance(value, dict)
 
 
-def _intact_length(name: str, data: bytes) -> int:
-    """Length of the prefix of whole records. Only the file's final line may be torn."""
-    complete = data.rfind(b"\n") + 1
-    # An unterminated tail is always the torn final line. A terminated last line may be one too.
-    last_may_be_torn = complete == len(data)
-    kept = position = number = 0
-    while position < complete:
-        newline = data.index(b"\n", position)
-        number += 1
-        if _is_record(data[position:newline]):
-            kept = newline + 1
-        elif last_may_be_torn and newline + 1 == complete:
-            break
-        else:
-            raise CorruptFixture("line is not valid JSON", file=name, line=number)
-        position = newline + 1
-    return kept
+def _read_tail(path: Path, limit: int) -> tuple[int, bytes]:
+    """The last ``limit`` bytes and the absolute offset they start at. Never reads the prefix."""
+    size = path.stat().st_size
+    window = size if size < limit else limit
+    with path.open("rb") as stream:
+        stream.seek(size - window)
+        return size - window, stream.read(window)
 
 
-def _recover_torn_tail(path: Path) -> int:
-    """Truncate a torn final line durably. Returns the bytes dropped; 0 when the file is intact."""
-    data = path.read_bytes()
-    kept = _intact_length(path.name, data)
-    if kept == len(data):
+def _truncate(path: Path, kept: int, size: int) -> int:
+    if kept >= size:
         return 0
     with path.open("r+b") as stream:
         stream.truncate(kept)
         stream.flush()
         os.fsync(stream.fileno())
-    return len(data) - kept
+    return size - kept
+
+
+def _recover_streamed_tail(path: Path) -> int:
+    """Events and gaps stay small enough to scan line by line. A bad earlier line still fails."""
+    size = path.stat().st_size
+    kept = 0
+    number = 0
+    with path.open("rb") as stream:
+        while True:
+            line = stream.readline()
+            if not line:
+                break
+            number += 1
+            body = line[:-1] if line.endswith(b"\n") else line
+            last = stream.tell() == size
+            if _is_record(body) and line.endswith(b"\n"):
+                kept = stream.tell()
+                continue
+            if last:
+                break
+            raise CorruptFixture("line is not valid JSON", file=path.name, line=number)
+    return _truncate(path, kept, size)
+
+
+def _recover_feed_tail(path: Path) -> int:
+    """Drop a torn final feed line by inspecting only the tail. Earlier bytes stay on disk."""
+    size = path.stat().st_size
+    if size == 0:
+        return 0
+    origin, data = _read_tail(path, _TAIL_SCAN)
+    if not data:
+        return 0
+    if data.endswith(b"\n"):
+        body = data[:-1]
+        previous = body.rfind(b"\n")
+        last_line = body[previous + 1 :]
+        if _is_record(last_line):
+            return 0
+        kept = origin + previous + 1 if previous >= 0 else origin
+    else:
+        previous = data.rfind(b"\n")
+        kept = origin + previous + 1 if previous >= 0 else origin
+    return _truncate(path, kept, size)
+
+
+def _recover_torn_tail(path: Path) -> int:
+    """Drop a torn final line. The raw feed is tail-scanned; events and gaps are streamed."""
+    if path.stat().st_size == 0:
+        return 0
+    if path.name == FEED_NAME:
+        return _recover_feed_tail(path)
+    return _recover_streamed_tail(path)
+
+
+def _utc_day(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%d")
+
+
+def _last_frame_ts(path: Path) -> float | None:
+    """Timestamp of the last complete feed frame, from the tail only."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return None
+    _origin, data = _read_tail(path, _TAIL_SCAN)
+    if data.endswith(b"\n"):
+        data = data[:-1]
+    previous = data.rfind(b"\n")
+    raw = data[previous + 1 :]
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    ts = record.get("ts") if isinstance(record, dict) else None
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    return float(ts)
+
+
+def iter_feed_lines(dataset_dir: Path) -> Iterator[bytes]:
+    """Feed frames in order: gzipped segments from oldest to newest, then the active file.
+
+    Each item is one line without a trailing newline. A missing file yields nothing.
+    """
+    for path in sorted(dataset_dir.glob("feed.jsonl.*.gz")):
+        with gzip.open(path, "rb") as stream:
+            for line in stream:
+                yield line.rstrip(b"\r\n")
+    active = dataset_dir / FEED_NAME
+    if active.is_file():
+        with active.open("rb") as stream:
+            for line in stream:
+                yield line.rstrip(b"\r\n")
+
+
+def _gzip_stream(source: Path, dest: Path) -> None:
+    with source.open("rb") as raw, gzip.open(dest, "wb") as archived:
+        while True:
+            chunk = raw.read(_TAIL_SCAN)
+            if not chunk:
+                break
+            archived.write(chunk)
 
 
 def seal_directory(
@@ -253,14 +360,29 @@ def seal_directory(
 class LiveRecorder:
     """Append ticks before publication and seal their exact bytes with a manifest."""
 
-    def __init__(self, dataset_dir: Path, *, clock: Clock, dataset_name: str | None = None) -> None:
+    def __init__(
+        self,
+        dataset_dir: Path,
+        *,
+        clock: Clock,
+        dataset_name: str | None = None,
+        segment_bytes: int = DEFAULT_FEED_SEGMENT_BYTES,
+        keep_segments: int = DEFAULT_FEED_KEEP_SEGMENTS,
+    ) -> None:
+        if type(segment_bytes) is not int or segment_bytes <= 0:
+            raise ValueError("segment_bytes must be a positive integer")
+        if type(keep_segments) is not int or keep_segments < 0:
+            raise ValueError("keep_segments must be a non-negative integer")
         self.dataset_dir = dataset_dir
         self.dataset_name = dataset_name
         self.clock = clock
+        self._segment_bytes = segment_bytes
+        self._keep_segments = keep_segments
         self._first_utc: str | None = None
         self._last_utc: str | None = None
         self._last_epoch: float | None = None
         self._sources: dict[str, str] = {}
+        self._feed_day: str | None = None
         self._failed = False
         self._sealed = False
         self._claimed = False
@@ -278,28 +400,35 @@ class LiveRecorder:
                 if dropped:
                     self.recovered_tails[name] = dropped
         self._restore_state()
+        self._cap_active_feed()
 
     def _restore_state(self) -> None:
-        """Re-derive the span and sources of a resumed events.jsonl so the manifest stays exact."""
+        """Re-derive the span and sources of events.jsonl, one line at a time."""
         path = self.dataset_dir / EVENTS_NAME
         if not path.is_file():
             return
-        for number, line in enumerate(path.read_bytes().splitlines(), 1):
-            try:
-                record = json.loads(line)
-                stamp, source = record["ts_utc"], record["source"]
-                epoch = parse_ts_utc(stamp)
-                if not isinstance(source, str):
-                    raise TypeError("source is not a string")
-            except (KeyError, TypeError, ValueError):
-                raise CorruptFixture(
-                    "event record cannot be resumed", file=EVENTS_NAME, line=number
-                ) from None
-            if self._first_utc is None:
-                self._first_utc = stamp
-            self._last_utc = stamp
-            self._last_epoch = epoch
-            self._sources[source] = source
+        number = 0
+        with path.open("rb") as stream:
+            for raw in stream:
+                number += 1
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                    stamp, source = record["ts_utc"], record["source"]
+                    epoch = parse_ts_utc(stamp)
+                    if not isinstance(source, str):
+                        raise TypeError("source is not a string")
+                except (KeyError, TypeError, ValueError):
+                    raise CorruptFixture(
+                        "event record cannot be resumed", file=EVENTS_NAME, line=number
+                    ) from None
+                if self._first_utc is None:
+                    self._first_utc = stamp
+                self._last_utc = stamp
+                self._last_epoch = epoch
+                self._sources[source] = source
 
     def record(self, observation: CurveObservation) -> None:
         if self._sealed or self._failed:
@@ -356,7 +485,71 @@ class LiveRecorder:
         data = (
             json.dumps(line, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n"
         ).encode("utf-8")
+        self._rotate_feed(len(data))
         self._persist(FEED_NAME, data)
+        self._feed_day = _utc_day(self.clock.now())
+
+    def _rotate_feed(self, incoming: int) -> None:
+        """Rotate or prune feed.jsonl before another frame would pass the cap or the UTC day."""
+        path = self.dataset_dir / FEED_NAME
+        if not path.is_file():
+            return
+        size = path.stat().st_size
+        if self._feed_day is None:
+            last = _last_frame_ts(path)
+            self._feed_day = _utc_day(last) if last is not None else None
+        today = _utc_day(self.clock.now())
+        day_changed = self._feed_day is not None and self._feed_day != today
+        if size > self._segment_bytes * 2:
+            self._keep_feed_tail(path)
+            self._feed_day = today
+            return
+        if not day_changed and size + incoming <= self._segment_bytes:
+            return
+        self._archive_feed(path)
+        self._feed_day = None
+
+    def _cap_active_feed(self) -> None:
+        """Apply the same cap at startup, before any new frame is read into memory."""
+        self._rotate_feed(0)
+
+    def _keep_feed_tail(self, path: Path) -> None:
+        """Replace an oversized feed with its last segment. The prefix is pruned, not loaded."""
+        size = path.stat().st_size
+        limit = self._segment_bytes
+        with path.open("rb") as stream:
+            stream.seek(size - limit)
+            data = stream.read(limit)
+        newline = data.find(b"\n")
+        if newline >= 0:
+            data = data[newline + 1 :]
+        temporary = path.with_name(path.name + ".tail")
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+        log.warning(
+            "pruned oversized feed.jsonl from %d bytes to %d",
+            size,
+            path.stat().st_size,
+        )
+
+    def _archive_feed(self, path: Path) -> None:
+        if self._keep_segments <= 0:
+            path.unlink()
+            log.warning("pruned feed.jsonl; feed_keep_segments is 0")
+            return
+        stamp = datetime.fromtimestamp(self.clock.now(), UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        dest = self.dataset_dir / f"feed.jsonl.{stamp}.gz"
+        _gzip_stream(path, dest)
+        path.unlink()
+        self._prune_archives()
+        log.info("rotated feed segment %s", dest.name)
+
+    def _prune_archives(self) -> None:
+        archives = sorted(self.dataset_dir.glob("feed.jsonl.*.gz"))
+        extra = len(archives) - self._keep_segments
+        for path in archives[:extra]:
+            path.unlink()
+            log.warning("pruned old feed segment %s", path.name)
 
     def _claim_dataset(self) -> None:
         """Refuse a directory holding foreign entries before this recorder's first write."""
