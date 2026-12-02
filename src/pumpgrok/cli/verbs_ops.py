@@ -84,6 +84,8 @@ def _live_serve(args: argparse.Namespace, settings: Settings) -> int:
             outage_s=settings.data.outage_s,
             auth_fail_limit=settings.data.auth_fail_limit,
             liquidity_margin_bps=settings.data.signal_liquidity_margin_bps,
+            feed_segment_bytes=settings.data.feed_segment_bytes,
+            feed_keep_segments=settings.data.feed_keep_segments,
         )
     except ValueError as exc:
         raise UsageError("live serve --rpc endpoint is invalid") from exc

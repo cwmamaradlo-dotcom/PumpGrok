@@ -99,8 +99,13 @@ class DataSettings(BaseModel):
     silence_s: float = Field(default=60.0, gt=0, le=3600)
     # A feed that stays down this long halts the desk. 429s stay on backoff.
     outage_s: float = Field(default=600.0, gt=0, le=86400)
-    # Consecutive 401/403 handshakes before the desk halts. Other errors reconnect.
+    # Consecutive 401/403 handshakes before an authenticated socket halts.
+    # PumpPortal has no credentials: its 403 is a transient backoff, not this limit.
     auth_fail_limit: int = Field(default=3, ge=1, le=20)
+    # Active feed.jsonl rotates at this size. Older segments are gzipped.
+    feed_segment_bytes: int = Field(default=512 * 1024 * 1024, ge=1_048_576)
+    # Gzipped feed segments kept besides the active file. Older ones are pruned.
+    feed_keep_segments: int = Field(default=3, ge=0, le=48)
     # Extra basis points above RISK's liquidity floor before a strategy may signal.
     # Zero matches the floor. RISK still checks every order on its own.
     signal_liquidity_margin_bps: int = Field(default=0, ge=0, le=10_000)

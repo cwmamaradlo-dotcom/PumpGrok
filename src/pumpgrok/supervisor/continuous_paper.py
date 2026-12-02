@@ -738,6 +738,8 @@ def serve_live_paper(
     outage_s: float = 600.0,
     auth_fail_limit: int = 3,
     liquidity_margin_bps: int = 0,
+    feed_segment_bytes: int | None = None,
+    feed_keep_segments: int | None = None,
 ) -> int:
     """Run the paper desk on the live feed until stopped, or for one window.
 
@@ -851,6 +853,8 @@ def serve_live_paper(
         auth_fail_limit=auth_fail_limit,
         feed_gate=gate,
         hold_mint=hold,
+        feed_segment_bytes=feed_segment_bytes,
+        feed_keep_segments=feed_keep_segments,
         max_observations=(
             max_observations if max_observations is not None else feed_loop._MAX_OBSERVATIONS
         ),
